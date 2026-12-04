@@ -42,6 +42,9 @@ struct TsqlParser;
 #[derive(Debug, Clone)]
 struct SourceLine {
     number: u32,
+    /// Byte column where `text` starts: 0 for a whole line, the statement
+    /// start when several statements share a line.
+    col: u32,
     text: String,
     /// Normalised code: comments removed, layout whitespace outside string
     /// literals and quoted identifiers collapsed, trailing `;` dropped.
@@ -62,7 +65,28 @@ impl SourceLine {
 
     /// True for a `GO` batch separator line (not a `GO` inside a literal).
     fn is_batch_separator(&self) -> bool {
-        !self.starts_in_quote && self.trimmed.eq_ignore_ascii_case("GO")
+        !self.starts_in_quote && batch_separator_label(&self.trimmed).is_some()
+    }
+
+    /// Byte column just past `text`.
+    fn end_col(&self) -> u32 {
+        self.col + self.text.len() as u32
+    }
+}
+
+/// `GO` or `GO <count>` (sqlcmd repeats the batch `count` times, so the count
+/// is part of the label). Anything else on the line is not a separator.
+fn batch_separator_label(trimmed: &str) -> Option<String> {
+    let mut words = trimmed.split(' ');
+    if !words.next()?.eq_ignore_ascii_case("GO") {
+        return None;
+    }
+    match (words.next(), words.next()) {
+        (None, _) => Some("GO".to_string()),
+        (Some(count), None) if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(format!("GO {}", count))
+        }
+        _ => None,
     }
 }
 
@@ -226,6 +250,7 @@ fn lines(source: &str) -> Vec<SourceLine> {
             let trimmed = normalize_line(code, &mut quote);
             SourceLine {
                 number: i as u32,
+                col: 0,
                 text: text.to_string(),
                 trimmed,
                 starts_in_quote,
@@ -353,9 +378,9 @@ fn leaf(id: &str, node_type: &str, label: &str, line: &SourceLine) -> SemanticNo
         node_type,
         label,
         line.number,
-        0,
+        line.col,
         line.number,
-        line.text.len() as u32,
+        line.end_col(),
         "",
     )
     .build()
@@ -481,9 +506,9 @@ fn parse_select_statement(id: &str, source_lines: &[SourceLine]) -> SemanticNode
                 *node_type,
                 label,
                 line.number,
-                0,
+                line.col,
                 clause_lines.last().copied().unwrap_or(line).number,
-                clause_lines.last().copied().unwrap_or(line).text.len() as u32,
+                clause_lines.last().copied().unwrap_or(line).end_col(),
                 "",
             )
             .children(clause_children)
@@ -496,9 +521,9 @@ fn parse_select_statement(id: &str, source_lines: &[SourceLine]) -> SemanticNode
         "select_statement",
         "SELECT",
         first.number,
-        0,
+        first.col,
         last.number,
-        last.text.len() as u32,
+        last.end_col(),
         "",
     )
     .children(children)
@@ -532,9 +557,9 @@ fn parse_routine(
         node_type,
         label,
         first.number,
-        0,
+        first.col,
         last.number,
-        last.text.len() as u32,
+        last.end_col(),
         "",
     )
     .children(children)
@@ -542,15 +567,547 @@ fn parse_routine(
 }
 
 /// Unmodeled statements (INSERT, UPDATE, DECLARE, ...) are kept
-/// conservatively: one `statement` leaf per non-empty code line, so a change
-/// to any of them is never certified as formatting.
-fn parse_statement_lines(id: &str, source_lines: &[SourceLine]) -> Vec<SemanticNode> {
-    source_lines
+/// conservatively: a one-line statement is a `statement` leaf; a longer one is
+/// a `statement` labelled with its first code line, with one `statement_line`
+/// leaf per further code line, so a change to any line is never certified as
+/// formatting.
+fn parse_generic_statement(id: &str, source_lines: &[SourceLine]) -> Option<SemanticNode> {
+    let code: Vec<&SourceLine> = source_lines
         .iter()
         .filter(|line| !line.is_blank())
+        .collect();
+    let (first, rest) = code.split_first()?;
+    if rest.is_empty() {
+        return Some(leaf(id, "statement", &first.trimmed, first));
+    }
+    let last = rest.last().copied().unwrap_or(first);
+    let children = rest
+        .iter()
         .enumerate()
-        .map(|(i, line)| leaf(&format!("{}.{}", id, i), "statement", &line.trimmed, line))
-        .collect()
+        .map(|(i, line)| {
+            leaf(
+                &format!("{}.{}", id, i),
+                "statement_line",
+                &line.trimmed,
+                line,
+            )
+        })
+        .collect();
+    Some(
+        SemanticNodeBuilder::new(
+            id,
+            "statement",
+            first.trimmed.clone(),
+            first.number,
+            first.col,
+            last.number,
+            last.end_col(),
+            "",
+        )
+        .children(children)
+        .build(),
+    )
+}
+
+/// Model one statement: SELECT and procedure/function definitions get their
+/// structured nodes, everything else the conservative generic form.
+fn parse_statement(id: &str, source_lines: &[SourceLine]) -> Option<SemanticNode> {
+    let first = source_lines
+        .iter()
+        .find(|line| !line.is_blank())
+        .map(|line| line.trimmed.as_str())?;
+    let starts = |words: &[&str]| keyword_prefix(first, words).is_some();
+
+    if starts(&["CREATE", "OR", "ALTER", "PROCEDURE"])
+        || starts(&["CREATE", "OR", "ALTER", "PROC"])
+        || starts(&["CREATE", "PROCEDURE"])
+        || starts(&["CREATE", "PROC"])
+        || starts(&["ALTER", "PROCEDURE"])
+        || starts(&["ALTER", "PROC"])
+    {
+        let keyword = if first.to_ascii_uppercase().contains("PROCEDURE") {
+            "PROCEDURE"
+        } else {
+            "PROC"
+        };
+        Some(parse_routine(
+            id,
+            source_lines,
+            "create_or_alter_procedure_statement",
+            keyword,
+        ))
+    } else if starts(&["CREATE", "OR", "ALTER", "FUNCTION"])
+        || starts(&["CREATE", "FUNCTION"])
+        || starts(&["ALTER", "FUNCTION"])
+    {
+        Some(parse_routine(
+            id,
+            source_lines,
+            "create_or_alter_function_statement",
+            "FUNCTION",
+        ))
+    } else if starts(&["SELECT"]) {
+        Some(parse_select_statement(id, source_lines))
+    } else {
+        parse_generic_statement(id, source_lines)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement and batch segmentation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TokenKind {
+    Word,
+    Quoted,
+    Punct(char),
+}
+
+/// A code token of the comment-free source. Positions are 0-based line and
+/// UTF-8 byte column; `end_line` is the line the token ends on (a quoted
+/// token may span lines).
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokenKind,
+    /// Upper-cased text for words, empty otherwise.
+    word: String,
+    line: usize,
+    col: usize,
+    end_line: usize,
+}
+
+impl Token {
+    fn is_word(&self, word: &str) -> bool {
+        self.kind == TokenKind::Word && self.word == word
+    }
+
+    fn is_punct(&self, c: char) -> bool {
+        self.kind == TokenKind::Punct(c)
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '$'
+}
+
+/// Tokenize comment-free code lines into words, quoted literals/identifiers
+/// (`'...'`, `"..."`, `[...]`, doubled delimiter = escape) and punctuation.
+fn tokenize(code_lines: &[&str]) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    // An open quoted token: (close delimiter, start line, start col).
+    let mut open: Option<(char, usize, usize)> = None;
+    for (line_no, line) in code_lines.iter().enumerate() {
+        let mut chars = line.char_indices().peekable();
+        while let Some((col, c)) = chars.next() {
+            if let Some((close, start_line, start_col)) = open {
+                if c == close {
+                    if chars.peek().map(|&(_, n)| n) == Some(close) {
+                        chars.next();
+                    } else {
+                        tokens.push(Token {
+                            kind: TokenKind::Quoted,
+                            word: String::new(),
+                            line: start_line,
+                            col: start_col,
+                            end_line: line_no,
+                        });
+                        open = None;
+                    }
+                }
+                continue;
+            }
+            if c.is_whitespace() {
+                continue;
+            }
+            if let Some(close) = quote_close(c) {
+                open = Some((close, line_no, col));
+                continue;
+            }
+            if is_word_char(c) {
+                let mut end = col + c.len_utf8();
+                while let Some(&(next_col, next)) = chars.peek() {
+                    if !is_word_char(next) {
+                        break;
+                    }
+                    end = next_col + next.len_utf8();
+                    chars.next();
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Word,
+                    word: line[col..end].to_ascii_uppercase(),
+                    line: line_no,
+                    col,
+                    end_line: line_no,
+                });
+                continue;
+            }
+            tokens.push(Token {
+                kind: TokenKind::Punct(c),
+                word: String::new(),
+                line: line_no,
+                col,
+                end_line: line_no,
+            });
+        }
+    }
+    if let Some((_, start_line, start_col)) = open {
+        // Unterminated literal: it runs to the end of the source.
+        tokens.push(Token {
+            kind: TokenKind::Quoted,
+            word: String::new(),
+            line: start_line,
+            col: start_col,
+            end_line: code_lines.len().saturating_sub(1),
+        });
+    }
+    tokens
+}
+
+/// Words that begin a T-SQL statement.
+const STATEMENT_KEYWORDS: &[&str] = &[
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "BREAK",
+    "BULK",
+    "CHECKPOINT",
+    "CLOSE",
+    "COMMIT",
+    "CONTINUE",
+    "CREATE",
+    "DBCC",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "FETCH",
+    "GOTO",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "MERGE",
+    "OPEN",
+    "PRINT",
+    "RAISERROR",
+    "RESTORE",
+    "RETURN",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SELECT",
+    "SET",
+    "THROW",
+    "TRUNCATE",
+    "UPDATE",
+    "USE",
+    "WAITFOR",
+    "WHILE",
+    "WITH",
+];
+
+/// Objects that `DROP <object>` removes as a statement of its own (as opposed
+/// to `ALTER TABLE ... DROP COLUMN / CONSTRAINT ...`).
+const DROPPABLE_OBJECTS: &[&str] = &[
+    "DATABASE",
+    "FUNCTION",
+    "INDEX",
+    "LOGIN",
+    "PROC",
+    "PROCEDURE",
+    "ROLE",
+    "SCHEMA",
+    "SEQUENCE",
+    "STATISTICS",
+    "SYNONYM",
+    "TABLE",
+    "TRIGGER",
+    "TYPE",
+    "USER",
+    "VIEW",
+];
+
+fn next_is(tokens: &[Token], i: usize, words: &[&str]) -> bool {
+    tokens
+        .get(i + 1)
+        .is_some_and(|t| t.kind == TokenKind::Word && words.contains(&t.word.as_str()))
+}
+
+/// `BEGIN` forms that are statements of their own rather than blocks.
+const BEGIN_NON_BLOCK: &[&str] = &[
+    "TRAN",
+    "TRANSACTION",
+    "DISTRIBUTED",
+    "DIALOG",
+    "CONVERSATION",
+];
+
+/// Words after which the next line continues the same statement
+/// (`UNION ALL` / `SELECT`, `AS` / `SELECT`, `CURSOR FOR` / `SELECT`, ...).
+const CONTINUATION_WORDS: &[&str] = &[
+    "ALL",
+    "AND",
+    "AS",
+    "ELSE",
+    "EXCEPT",
+    "EXISTS",
+    "FOR",
+    "IN",
+    "INTERSECT",
+    "NOT",
+    "OR",
+    "THEN",
+    "UNION",
+];
+
+/// True when the token at `i` starts a statement in its own right (as
+/// opposed to e.g. `UPDATE(col)` in a trigger condition, `WITH (NOLOCK)`, a
+/// `GROUP BY ... WITH ROLLUP` or `BEGIN CATCH`, which joins its `BEGIN TRY`).
+fn is_statement_keyword(tokens: &[Token], i: usize) -> bool {
+    let token = &tokens[i];
+    if token.kind != TokenKind::Word || !STATEMENT_KEYWORDS.contains(&token.word.as_str()) {
+        return false;
+    }
+    let next = tokens.get(i + 1);
+    let after = tokens.get(i + 2);
+    match token.word.as_str() {
+        "UPDATE" | "INSERT" => !next.is_some_and(|t| t.is_punct('(')),
+        "BEGIN" => !next.is_some_and(|t| t.is_word("CATCH")),
+        // A CTE: `WITH name AS (`, `WITH name (cols) AS (`, `WITH XMLNAMESPACES (`.
+        "WITH" => match next {
+            Some(t) if t.is_word("XMLNAMESPACES") => true,
+            Some(t) if matches!(t.kind, TokenKind::Word | TokenKind::Quoted) => {
+                after.is_some_and(|t| t.is_word("AS") || t.is_punct('('))
+            }
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+fn is_block_begin(tokens: &[Token], i: usize) -> bool {
+    tokens[i].is_word("BEGIN")
+        && !tokens.get(i + 1).is_some_and(|t| {
+            t.kind == TokenKind::Word && BEGIN_NON_BLOCK.contains(&t.word.as_str())
+        })
+}
+
+/// Definitions that by T-SQL rule run to the end of their batch.
+fn is_batch_scoped_definition(tokens: &[Token], i: usize) -> bool {
+    let word = |k: usize| tokens.get(i + k).map_or("", |t| t.word.as_str());
+    let object = match (word(0), word(1), word(2)) {
+        ("CREATE", "OR", "ALTER") => word(3),
+        ("CREATE", object, _) | ("ALTER", object, _) => object,
+        _ => return false,
+    };
+    matches!(
+        object,
+        "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "VIEW"
+    )
+}
+
+/// Per-statement scanner state.
+struct StatementState {
+    /// The verb whose continuation rules apply (`INSERT` for
+    /// `WITH ... INSERT`, the body's verb inside `IF`).
+    verb: String,
+    /// The word after the first one (`TABLE` in `ALTER TABLE`).
+    object: String,
+    paren: usize,
+    /// Open `BEGIN ... END` / `CASE ... END` blocks.
+    block: usize,
+    /// Bodies still owed by `IF` / `WHILE` / `ELSE`.
+    pending_bodies: usize,
+    /// `INSERT` has its source (`VALUES` / `SELECT` / `EXEC`), a CTE its main
+    /// statement, or `ALTER` its `SET` list.
+    seen_main: bool,
+    /// A procedure/function/trigger/view: the rest of the batch is its body.
+    to_batch_end: bool,
+}
+
+impl StatementState {
+    fn new(tokens: &[Token], i: usize) -> Self {
+        let verb = tokens[i].word.clone();
+        StatementState {
+            pending_bodies: usize::from(verb == "IF" || verb == "WHILE"),
+            verb,
+            object: tokens.get(i + 1).map_or(String::new(), |t| t.word.clone()),
+            paren: 0,
+            block: 0,
+            seen_main: false,
+            to_batch_end: is_batch_scoped_definition(tokens, i),
+        }
+    }
+
+    /// Does the line-initial token at `i` (depth 0) start a new statement?
+    fn line_starts_new_statement(&self, tokens: &[Token], i: usize) -> bool {
+        if self.to_batch_end || self.pending_bodies > 0 || !is_statement_keyword(tokens, i) {
+            return false;
+        }
+        // MERGE has WHEN ... THEN UPDATE/INSERT/DELETE arms and must end in `;`.
+        if self.verb == "MERGE" {
+            return false;
+        }
+        let prev = &tokens[i - 1];
+        match prev.kind {
+            TokenKind::Word if CONTINUATION_WORDS.contains(&prev.word.as_str()) => return false,
+            TokenKind::Punct(c) if "(,=<>+-*/%&|^.".contains(c) => return false,
+            _ => {}
+        }
+        let word = tokens[i].word.as_str();
+        match (self.verb.as_str(), word) {
+            ("INSERT", "SELECT" | "EXEC" | "EXECUTE" | "WITH") if !self.seen_main => false,
+            ("WITH", "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE") if !self.seen_main => {
+                false
+            }
+            ("UPDATE", "SET") => false,
+            // `ALTER TABLE t` / `ALTER COLUMN ...`, `DROP COLUMN ...`;
+            // `ALTER DATABASE d` / `SET ...`, `ALTER TABLE t` / `SET (...)`.
+            ("ALTER", "ALTER") => !next_is(tokens, i, &["COLUMN"]),
+            ("ALTER", "DROP") => next_is(tokens, i, DROPPABLE_OBJECTS),
+            ("ALTER", "SET") => {
+                self.seen_main
+                    || !(self.object == "DATABASE"
+                        || tokens.get(i + 1).is_some_and(|t| t.is_punct('(')))
+            }
+            // `OFFSET n ROWS` / `FETCH NEXT m ROWS ONLY`.
+            (_, "FETCH") if prev.is_word("ROW") || prev.is_word("ROWS") => false,
+            _ => true,
+        }
+    }
+
+    /// Account for token `i`, which belongs to this statement. Returns true
+    /// when it is a top-level `;` that ends the statement.
+    fn consume(&mut self, tokens: &[Token], i: usize, is_first: bool) -> bool {
+        let token = &tokens[i];
+        match token.kind {
+            TokenKind::Punct('(') => self.paren += 1,
+            TokenKind::Punct(')') => self.paren = self.paren.saturating_sub(1),
+            TokenKind::Punct(';') => {
+                return self.paren == 0 && self.block == 0 && !self.to_batch_end;
+            }
+            TokenKind::Word => {
+                let at_top = self.paren == 0 && self.block == 0;
+                let word = token.word.as_str();
+                if at_top && !is_first {
+                    if self.pending_bodies > 0
+                        && (is_statement_keyword(tokens, i) || is_block_begin(tokens, i))
+                    {
+                        // This statement or block is the body of IF/WHILE/ELSE.
+                        self.pending_bodies -= 1;
+                        if word == "IF" || word == "WHILE" {
+                            self.pending_bodies += 1;
+                        }
+                        self.verb = word.to_string();
+                        self.seen_main = false;
+                    } else if word == "ELSE" {
+                        self.pending_bodies += 1;
+                    } else if self.verb == "INSERT"
+                        && matches!(word, "SELECT" | "EXEC" | "EXECUTE" | "VALUES" | "DEFAULT")
+                    {
+                        self.seen_main = true;
+                    } else if self.verb == "ALTER" && word == "SET" {
+                        // One SET list per ALTER; a later SET is a new statement.
+                        self.seen_main = true;
+                    } else if self.verb == "WITH"
+                        && !self.seen_main
+                        && matches!(word, "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+                    {
+                        self.verb = word.to_string();
+                    }
+                }
+                if is_block_begin(tokens, i) || word == "CASE" {
+                    self.block += 1;
+                } else if word == "END"
+                    && !tokens.get(i + 1).is_some_and(|t| t.is_word("CONVERSATION"))
+                {
+                    self.block = self.block.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Indices of the tokens that start a statement, for the tokens of one batch.
+fn statement_starts(tokens: &[Token]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut state: Option<StatementState> = None;
+    let mut after_terminator = false;
+    for i in 0..tokens.len() {
+        let token = &tokens[i];
+        let starts_new = match &state {
+            // Stray `;` (e.g. the `;WITH` idiom) belongs to no statement.
+            _ if token.is_punct(';') && (state.is_none() || after_terminator) => continue,
+            None => true,
+            // `IF ... ;` `ELSE ...;` and `BEGIN TRY ... END TRY;` `BEGIN CATCH`
+            // continue the statement the `;` seemed to end.
+            Some(_) if after_terminator => {
+                !(token.is_word("ELSE")
+                    || (token.is_word("BEGIN")
+                        && tokens.get(i + 1).is_some_and(|t| t.is_word("CATCH"))))
+            }
+            Some(s) => {
+                let line_initial = tokens[i - 1].end_line < token.line;
+                line_initial
+                    && s.paren == 0
+                    && s.block == 0
+                    && s.line_starts_new_statement(tokens, i)
+            }
+        };
+        after_terminator = false;
+        if starts_new {
+            starts.push(i);
+            state = Some(StatementState::new(tokens, i));
+        }
+        if let Some(s) = state.as_mut() {
+            if s.consume(tokens, i, starts_new) {
+                after_terminator = true;
+            }
+        }
+    }
+    starts
+}
+
+/// The part of the source from `start` up to (not including) `end`, both
+/// (line, byte col), as statement-local `SourceLine`s. Normalisation restarts
+/// at the statement start, which is always outside any literal.
+fn slice_lines(
+    src_lines: &[&str],
+    code_lines: &[&str],
+    start: (usize, usize),
+    end: (usize, usize),
+) -> Vec<SourceLine> {
+    let mut quote = None;
+    let mut out = Vec::new();
+    for line_no in start.0..=end.0.min(src_lines.len().saturating_sub(1)) {
+        let text = src_lines[line_no];
+        if line_no == end.0 && end.1 == 0 && line_no > start.0 {
+            // The next statement starts this line.
+            break;
+        }
+        let lo = if line_no == start.0 { start.1 } else { 0 };
+        let mut hi = if line_no == end.0 { end.1 } else { text.len() };
+        if hi < text.len() {
+            // Cut before the next statement on the same line: the gap is layout.
+            hi = lo + text[lo..hi].trim_end().len();
+        }
+        let starts_in_quote = quote.is_some();
+        let trimmed = normalize_line(&code_lines[line_no][lo..hi], &mut quote);
+        out.push(SourceLine {
+            number: line_no as u32,
+            col: lo as u32,
+            text: text[lo..hi].to_string(),
+            trimmed,
+            starts_in_quote,
+            ends_in_quote: quote.is_some(),
+        });
+    }
+    out
 }
 
 /// Exact end of the source: the row is the number of LFs and the column the
@@ -565,52 +1122,66 @@ fn source_end(source: &str) -> (u32, u32) {
     (row, col)
 }
 
+/// The tree: one node per top-level statement, in source order, with a
+/// `batch_separator` leaf for each `GO` line. A statement never crosses a
+/// batch boundary.
 fn parse_source(source: &str) -> SemanticNode {
-    let source_lines = lines(source);
-    // Dispatch on the first line that holds code; comment-only and blank
-    // lines (already blanked by `strip_comments`) are skipped.
-    let first_nonempty = source_lines
-        .iter()
-        .find(|line| !line.is_blank())
-        .map(|line| line.trimmed.as_str())
-        .unwrap_or_default();
-    let starts = |words: &[&str]| keyword_prefix(first_nonempty, words).is_some();
+    let whole_lines = lines(source);
+    let src_lines: Vec<&str> = source.lines().collect();
+    let code = strip_comments(source);
+    let code_lines: Vec<&str> = code.lines().collect();
+    let tokens = tokenize(&code_lines);
 
-    let children: Vec<SemanticNode> = if source_lines.is_empty() || first_nonempty.is_empty() {
-        Vec::new()
-    } else if starts(&["CREATE", "OR", "ALTER", "PROCEDURE"])
-        || starts(&["CREATE", "OR", "ALTER", "PROC"])
-        || starts(&["CREATE", "PROCEDURE"])
-        || starts(&["CREATE", "PROC"])
-        || starts(&["ALTER", "PROCEDURE"])
-        || starts(&["ALTER", "PROC"])
-    {
-        let keyword = if first_nonempty.to_ascii_uppercase().contains("PROCEDURE") {
-            "PROCEDURE"
-        } else {
-            "PROC"
-        };
-        vec![parse_routine(
-            "0.0",
-            &source_lines,
-            "create_or_alter_procedure_statement",
-            keyword,
-        )]
-    } else if starts(&["CREATE", "OR", "ALTER", "FUNCTION"])
-        || starts(&["CREATE", "FUNCTION"])
-        || starts(&["ALTER", "FUNCTION"])
-    {
-        vec![parse_routine(
-            "0.0",
-            &source_lines,
-            "create_or_alter_function_statement",
-            "FUNCTION",
-        )]
-    } else if starts(&["SELECT"]) {
-        vec![parse_select_statement("0.0", &source_lines)]
-    } else {
-        parse_statement_lines("0", &source_lines)
+    let mut children: Vec<SemanticNode> = Vec::new();
+    let emit_batch = |batch: &[Token], end_line: usize, children: &mut Vec<SemanticNode>| {
+        let starts = statement_starts(batch);
+        for (n, &start) in starts.iter().enumerate() {
+            let begin = (batch[start].line, batch[start].col);
+            let end = match starts.get(n + 1) {
+                Some(&next) => (batch[next].line, batch[next].col),
+                // The last statement keeps its whole last line (trailing comments).
+                None => (end_line, src_lines.get(end_line).map_or(0, |l| l.len())),
+            };
+            let id = format!("0.{}", children.len());
+            if let Some(node) =
+                parse_statement(&id, &slice_lines(&src_lines, &code_lines, begin, end))
+            {
+                children.push(node);
+            }
+        }
     };
+
+    let mut batch_start = 0;
+    let mut token_index = 0;
+    for line in &whole_lines {
+        if !line.is_batch_separator() {
+            continue;
+        }
+        let line_no = line.number as usize;
+        let batch_end = token_index
+            + tokens[token_index..]
+                .iter()
+                .take_while(|t| t.line < line_no)
+                .count();
+        let batch = &tokens[batch_start..batch_end];
+        if let Some(last) = batch.last() {
+            emit_batch(batch, last.end_line, &mut children);
+        }
+        // Skip the separator's own tokens (`GO`, the count).
+        token_index = batch_end
+            + tokens[batch_end..]
+                .iter()
+                .take_while(|t| t.line == line_no)
+                .count();
+        batch_start = token_index;
+        let label = batch_separator_label(&line.trimmed).unwrap_or_default();
+        let id = format!("0.{}", children.len());
+        children.push(leaf(&id, "batch_separator", &label, line));
+    }
+    let batch = &tokens[batch_start..];
+    if let Some(last) = batch.last() {
+        emit_batch(batch, last.end_line, &mut children);
+    }
 
     let (end_row, end_col) = source_end(source);
     SemanticNodeBuilder::new(
@@ -1159,5 +1730,183 @@ mod tests {
         );
         // Multi-line literal: layout after the literal closes is still layout.
         assert_style_only("SELECT 'a\n  b' AS v\n", "SELECT 'a\n  b'    AS   v  \n");
+    }
+
+    // ---- #8: one node per statement, GO batches are separated ----
+
+    /// Top-level children as `type|label`.
+    fn top_level(source: &str) -> Vec<String> {
+        tree(source)["children"]
+            .as_array()
+            .expect("children")
+            .iter()
+            .map(|n| {
+                format!(
+                    "{}|{}",
+                    n["node_type"].as_str().unwrap_or(""),
+                    n["label"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn go_batches_are_separated_and_removing_go_is_semantic() {
+        // Exact tree from the issue.
+        assert_eq!(
+            top_level("SELECT 1;\nGO\nSELECT 2;\nGO\n"),
+            [
+                "select_statement|SELECT",
+                "batch_separator|GO",
+                "select_statement|SELECT",
+                "batch_separator|GO",
+            ]
+        );
+        // Exact repro pair from the issue.
+        assert_semantic("SELECT 1;\nGO\nSELECT 2;\n", "SELECT 1;\nSELECT 2;\n");
+        // The repeat count is part of the separator; `go` is case-insensitive.
+        assert_eq!(
+            top_level("EXEC p;\ngo 5\n"),
+            ["statement|EXEC p", "batch_separator|GO 5"]
+        );
+        // A batch-scoped definition ends at its GO, not at the end of the file.
+        assert_eq!(
+            top_level(
+                "CREATE PROCEDURE dbo.p AS\nBEGIN\n    SELECT 1;\n    SELECT 2;\nEND\nGO\nEXEC dbo.p;\n"
+            ),
+            [
+                "create_or_alter_procedure_statement|dbo.p",
+                "batch_separator|GO",
+                "statement|EXEC dbo.p",
+            ]
+        );
+        // GO inside a literal is data, not a separator.
+        assert_eq!(
+            top_level("SELECT 'a\nGO\nb' AS v\n"),
+            ["select_statement|SELECT"]
+        );
+    }
+
+    #[test]
+    fn consecutive_statements_are_separate_top_level_nodes() {
+        // Exact shape from the issue: two statements, not two select_clauses.
+        assert_eq!(
+            top_level("SELECT 1;\nSELECT 2;"),
+            ["select_statement|SELECT", "select_statement|SELECT"]
+        );
+        assert_eq!(
+            labels_of("SELECT 1;\nSELECT 2;", "select_clause"),
+            ["1", "2"]
+        );
+        // Several statements on one line; the second starts after the `;`.
+        let same_line = tree("SELECT 1; SELECT 2;");
+        assert_eq!(same_line["children"].as_array().map(Vec::len), Some(2));
+        assert_eq!(same_line["children"][1]["position"]["start_col"], 10);
+        // Without semicolons, a statement keyword at the start of a line
+        // begins the next statement.
+        assert_eq!(
+            top_level(
+                "DECLARE @x int\nSET @x = 1\nSELECT @x\nFROM t\nWHERE a = @x\n\
+                 UPDATE t\nSET a = 1\nWHERE b = 2\nDELETE FROM t WHERE a = 2\n"
+            ),
+            [
+                "statement|DECLARE @x int",
+                "statement|SET @x = 1",
+                "select_statement|SELECT",
+                "statement|UPDATE t",
+                "statement|DELETE FROM t WHERE a = 2",
+            ]
+        );
+        // Moving a statement is visible at statement level.
+        assert_semantic("SELECT 1;\nSELECT 2;\n", "SELECT 2;\nSELECT 1;\n");
+        assert_style_only("SELECT 1;\nSELECT 2;\n", "SELECT 1;   SELECT 2;\n");
+    }
+
+    #[test]
+    fn compound_statements_stay_whole() {
+        for (source, expected) in [
+            (
+                "INSERT INTO t (a)\nSELECT 1\nUNION ALL\nSELECT 2\nSELECT 3\n",
+                vec!["statement|INSERT INTO t (a)", "select_statement|SELECT"],
+            ),
+            (
+                ";WITH c AS (\n    SELECT 1 AS a\n)\nSELECT a FROM c\nSELECT 2\n",
+                vec!["statement|WITH c AS (", "select_statement|SELECT"],
+            ),
+            (
+                "IF @x = 1\n    SELECT 1\nELSE IF @x = 2\n    SELECT 2\nELSE\nBEGIN\n    SELECT 3;\n    SELECT 4;\nEND\nSELECT 5\n",
+                vec!["statement|IF @x = 1", "select_statement|SELECT"],
+            ),
+            (
+                "IF @x = 1 SELECT 1; ELSE SELECT 2;\nSELECT 3;\n",
+                vec!["statement|IF @x = 1 SELECT 1; ELSE SELECT 2", "select_statement|SELECT"],
+            ),
+            (
+                "BEGIN TRY\n    SELECT 1/0;\nEND TRY\nBEGIN CATCH\n    SELECT ERROR_MESSAGE();\nEND CATCH;\nBEGIN TRAN;\nCOMMIT;\n",
+                vec!["statement|BEGIN TRY", "statement|BEGIN TRAN", "statement|COMMIT"],
+            ),
+            (
+                "MERGE t AS tgt\nUSING s AS src ON tgt.id = src.id\nWHEN MATCHED THEN\n    UPDATE SET tgt.v = src.v\nWHEN NOT MATCHED THEN\n    INSERT (id, v) VALUES (src.id, src.v);\nSELECT 1;\n",
+                vec!["statement|MERGE t AS tgt", "select_statement|SELECT"],
+            ),
+            (
+                "DECLARE c CURSOR FOR\nSELECT a FROM t\nOPEN c\n",
+                vec!["statement|DECLARE c CURSOR FOR", "statement|OPEN c"],
+            ),
+            (
+                "ALTER TABLE t\nDROP COLUMN b\nDROP TABLE u\n",
+                vec!["statement|ALTER TABLE t", "statement|DROP TABLE u"],
+            ),
+            (
+                "SELECT b\nFROM t WITH (NOLOCK)\nGROUP BY b\nWITH ROLLUP\nORDER BY b\nOFFSET 1 ROWS\nFETCH NEXT 2 ROWS ONLY;\n",
+                vec!["select_statement|SELECT"],
+            ),
+            (
+                "SELECT CASE WHEN a = 1 THEN 'x'\nELSE 'y' END AS c\nFROM t\nWHERE a IN (\nSELECT a FROM u)\n",
+                vec!["select_statement|SELECT"],
+            ),
+            (
+                "IF UPDATE(a)\n    PRINT 1\nPRINT 2\n",
+                vec!["statement|IF UPDATE(a)", "statement|PRINT 2"],
+            ),
+        ] {
+            assert_eq!(top_level(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn segmentation_survives_malformed_input() {
+        // Unbalanced quotes/brackets/blocks, NUL, CRLF and stray separators:
+        // always a valid tree with unique ids and ordered ranges, never a panic.
+        let atoms = [
+            "SELECT", " ", "\n", "GO", "GO 3", ";", "'", "\"", "[", "]", "(", ")", "--", "/*",
+            "*/", "BEGIN", "END", "CASE", "IF", "ELSE", "WITH", "a", "λ", "\r\n", "INSERT",
+            "MERGE", "\u{0}", "ß", "TRY", "CATCH", "UPDATE", "SET", ",", "ALTER", "AS", "N'",
+        ];
+        fn walk(node: &serde_json::Value, ids: &mut std::collections::HashSet<String>) {
+            assert!(ids.insert(node["id"].as_str().expect("id").to_string()));
+            let p = &node["position"];
+            let get = |k: &str| p[k].as_u64().expect(k);
+            assert!((get("end_line"), get("end_col")) >= (get("start_line"), get("start_col")));
+            for child in node["children"].as_array().expect("children") {
+                walk(child, ids);
+            }
+        }
+        let mut seed: u64 = 12345;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..3000 {
+            let src: String = (0..next() % 30)
+                .map(|_| atoms[next() % atoms.len()])
+                .collect();
+            let out = process_impl(&src);
+            assert_eq!(out, process_impl(&src), "deterministic: {src:?}");
+            let tree: serde_json::Value = serde_json::from_str(&out).expect("json");
+            walk(&tree, &mut std::collections::HashSet::new());
+        }
     }
 }
