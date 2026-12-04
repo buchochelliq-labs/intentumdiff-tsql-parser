@@ -65,7 +65,7 @@ impl SourceLine {
 
     /// True for a `GO` batch separator line (not a `GO` inside a literal).
     fn is_batch_separator(&self) -> bool {
-        !self.starts_in_quote && batch_separator_label(&self.trimmed).is_some()
+        !self.starts_in_quote && batch_separator_count(&self.trimmed).is_some()
     }
 
     /// Byte column just past `text`.
@@ -74,19 +74,32 @@ impl SourceLine {
     }
 }
 
-/// `GO` or `GO <count>` (sqlcmd repeats the batch `count` times, so the count
-/// is part of the label). Anything else on the line is not a separator.
-fn batch_separator_label(trimmed: &str) -> Option<String> {
+/// The repeat count of a `GO` / `GO <count>` separator line (sqlcmd runs the
+/// preceding batch `count` times), as a decimal string without leading zeros;
+/// `None` when the line is not a separator.
+fn batch_separator_count(trimmed: &str) -> Option<String> {
     let mut words = trimmed.split(' ');
     if !words.next()?.eq_ignore_ascii_case("GO") {
         return None;
     }
     match (words.next(), words.next()) {
-        (None, _) => Some("GO".to_string()),
+        (None, _) => Some("1".to_string()),
         (Some(count), None) if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(format!("GO {}", count))
+            let digits = count.trim_start_matches('0');
+            Some(if digits.is_empty() { "0" } else { digits }.to_string())
         }
         _ => None,
+    }
+}
+
+/// Label of a `batch` node. A batch runs once whether it is ended by a plain
+/// `GO` (or `GO 1`) or by the end of the script, so those are all `batch`;
+/// a repeated batch carries its count (`GO 5` -> `batch GO 5`).
+fn batch_label(count: &str) -> String {
+    if count == "1" {
+        "batch".to_string()
+    } else {
+        format!("batch GO {}", count)
     }
 }
 
@@ -109,6 +122,12 @@ fn strip_comments(source: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut state = State::Code;
     let mut i = 0;
+    // A leading byte-order mark is an encoding marker, not code: blank it
+    // like a comment so the first statement starts after it.
+    if source.starts_with('\u{feff}') {
+        out.extend_from_slice(b"   ");
+        i = '\u{feff}'.len_utf8();
+    }
     while i < bytes.len() {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
@@ -1122,9 +1141,14 @@ fn source_end(source: &str) -> (u32, u32) {
     (row, col)
 }
 
-/// The tree: one node per top-level statement, in source order, with a
-/// `batch_separator` leaf for each `GO` line. A statement never crosses a
-/// batch boundary.
+/// The tree: one `batch` node per `GO`-separated batch that has statements,
+/// in source order, holding that batch's statements as children. A script
+/// without any `GO` is one batch, so statements sit at the same depth whether
+/// or not the script has separators. A batch starts at its first statement
+/// (leading comments and blank lines are not part of it) and ends at the end
+/// of its terminating `GO` line, or at its last statement when the script
+/// ends without one. The separator itself is not a node; its repeat count is
+/// in the batch label. A statement never crosses a batch boundary.
 fn parse_source(source: &str) -> SemanticNode {
     let whole_lines = lines(source);
     let src_lines: Vec<&str> = source.lines().collect();
@@ -1132,9 +1156,17 @@ fn parse_source(source: &str) -> SemanticNode {
     let code_lines: Vec<&str> = code.lines().collect();
     let tokens = tokenize(&code_lines);
 
-    let mut children: Vec<SemanticNode> = Vec::new();
-    let emit_batch = |batch: &[Token], end_line: usize, children: &mut Vec<SemanticNode>| {
+    let mut batches: Vec<SemanticNode> = Vec::new();
+    // `separator`: the terminating `GO` line and its repeat count, if any.
+    let mut emit_batch = |batch: &[Token], separator: Option<(&SourceLine, String)>| {
+        let Some(last) = batch.last() else {
+            // A batch without statements is not a node.
+            return;
+        };
+        let end_line = last.end_line;
+        let batch_id = format!("0.{}", batches.len());
         let starts = statement_starts(batch);
+        let mut statements = Vec::new();
         for (n, &start) in starts.iter().enumerate() {
             let begin = (batch[start].line, batch[start].col);
             let end = match starts.get(n + 1) {
@@ -1142,13 +1174,38 @@ fn parse_source(source: &str) -> SemanticNode {
                 // The last statement keeps its whole last line (trailing comments).
                 None => (end_line, src_lines.get(end_line).map_or(0, |l| l.len())),
             };
-            let id = format!("0.{}", children.len());
+            let id = format!("{}.{}", batch_id, statements.len());
             if let Some(node) =
                 parse_statement(&id, &slice_lines(&src_lines, &code_lines, begin, end))
             {
-                children.push(node);
+                statements.push(node);
             }
         }
+        let (Some(first), Some(last)) = (statements.first(), statements.last()) else {
+            return;
+        };
+        let start = (first.position.start_line, first.position.start_col);
+        let (end, count) = match separator {
+            Some((line, count)) => ((line.number, line.end_col()), count),
+            None => (
+                (last.position.end_line, last.position.end_col),
+                "1".to_string(),
+            ),
+        };
+        batches.push(
+            SemanticNodeBuilder::new(
+                batch_id,
+                "batch",
+                batch_label(&count),
+                start.0,
+                start.1,
+                end.0,
+                end.1,
+                "",
+            )
+            .children(statements)
+            .build(),
+        );
     };
 
     let mut batch_start = 0;
@@ -1163,10 +1220,8 @@ fn parse_source(source: &str) -> SemanticNode {
                 .iter()
                 .take_while(|t| t.line < line_no)
                 .count();
-        let batch = &tokens[batch_start..batch_end];
-        if let Some(last) = batch.last() {
-            emit_batch(batch, last.end_line, &mut children);
-        }
+        let count = batch_separator_count(&line.trimmed).unwrap_or_default();
+        emit_batch(&tokens[batch_start..batch_end], Some((line, count)));
         // Skip the separator's own tokens (`GO`, the count).
         token_index = batch_end
             + tokens[batch_end..]
@@ -1174,14 +1229,8 @@ fn parse_source(source: &str) -> SemanticNode {
                 .take_while(|t| t.line == line_no)
                 .count();
         batch_start = token_index;
-        let label = batch_separator_label(&line.trimmed).unwrap_or_default();
-        let id = format!("0.{}", children.len());
-        children.push(leaf(&id, "batch_separator", &label, line));
     }
-    let batch = &tokens[batch_start..];
-    if let Some(last) = batch.last() {
-        emit_batch(batch, last.end_line, &mut children);
-    }
+    emit_batch(&tokens[batch_start..], None);
 
     let (end_row, end_col) = source_end(source);
     SemanticNodeBuilder::new(
@@ -1194,7 +1243,7 @@ fn parse_source(source: &str) -> SemanticNode {
         end_col,
         "",
     )
-    .children(children)
+    .children(batches)
     .build()
 }
 
@@ -1732,58 +1781,271 @@ mod tests {
         assert_style_only("SELECT 'a\n  b' AS v\n", "SELECT 'a\n  b'    AS   v  \n");
     }
 
-    // ---- #8: one node per statement, GO batches are separated ----
+    // ---- #8: one node per statement, statements grouped by GO batch ----
 
-    /// Top-level children as `type|label`.
-    fn top_level(source: &str) -> Vec<String> {
+    fn type_label(n: &serde_json::Value) -> String {
+        format!(
+            "{}|{}",
+            n["node_type"].as_str().unwrap_or(""),
+            n["label"].as_str().unwrap_or("")
+        )
+    }
+
+    /// Statements of every batch, in source order, as `type|label`.
+    fn statements(source: &str) -> Vec<String> {
+        let tree = tree(source);
+        let mut out = Vec::new();
+        for batch in tree["children"].as_array().expect("children") {
+            assert_eq!(batch["node_type"], "batch", "root children are batches");
+            for statement in batch["children"].as_array().expect("statements") {
+                out.push(type_label(statement));
+            }
+        }
+        out
+    }
+
+    /// Batches as `label: [statement type|label, ...]`.
+    fn batches(source: &str) -> Vec<String> {
         tree(source)["children"]
             .as_array()
             .expect("children")
             .iter()
-            .map(|n| {
+            .map(|b| {
+                let kids: Vec<String> = b["children"]
+                    .as_array()
+                    .expect("statements")
+                    .iter()
+                    .map(type_label)
+                    .collect();
                 format!(
-                    "{}|{}",
-                    n["node_type"].as_str().unwrap_or(""),
-                    n["label"].as_str().unwrap_or("")
+                    "{}: [{}]",
+                    b["label"].as_str().unwrap_or(""),
+                    kids.join(", ")
                 )
             })
             .collect()
     }
 
     #[test]
-    fn go_batches_are_separated_and_removing_go_is_semantic() {
-        // Exact tree from the issue.
+    fn go_batches_are_containers_and_removing_go_is_semantic() {
+        // Exact source from the issue: each batch holds its statement and the
+        // GO is not a sibling node.
         assert_eq!(
-            top_level("SELECT 1;\nGO\nSELECT 2;\nGO\n"),
+            batches("SELECT 1;\nGO\nSELECT 2;\nGO\n"),
             [
-                "select_statement|SELECT",
-                "batch_separator|GO",
-                "select_statement|SELECT",
-                "batch_separator|GO",
+                "batch: [select_statement|SELECT]",
+                "batch: [select_statement|SELECT]",
             ]
         );
-        // Exact repro pair from the issue.
+        // Exact repro pair from the issue: removing the GO between two
+        // statements merges two batches into one.
         assert_semantic("SELECT 1;\nGO\nSELECT 2;\n", "SELECT 1;\nSELECT 2;\n");
-        // The repeat count is part of the separator; `go` is case-insensitive.
+        // ... and so does adding one.
+        assert_semantic(
+            "SELECT 1;\nSELECT 2;\nSELECT 3;\n",
+            "SELECT 1;\nGO\nSELECT 2;\nSELECT 3;\n",
+        );
+        // Moving a GO keeps the statements but regroups them.
+        assert_semantic(
+            "SELECT 1;\nGO\nSELECT 2;\nSELECT 3;\n",
+            "SELECT 1;\nSELECT 2;\nGO\nSELECT 3;\n",
+        );
+        // The repeat count is in the batch label; `go` is case-insensitive.
         assert_eq!(
-            top_level("EXEC p;\ngo 5\n"),
-            ["statement|EXEC p", "batch_separator|GO 5"]
+            batches("EXEC p;\ngo 5\n"),
+            ["batch GO 5: [statement|EXEC p]"]
+        );
+        assert_semantic("EXEC p;\nGO\n", "EXEC p;\nGO 5\n");
+        assert_semantic("EXEC p;\nGO 5\n", "EXEC p;\nGO 6\n");
+        // `GO 1` runs the batch once, exactly like `GO`; leading zeros are layout.
+        assert_style_only("EXEC p;\nGO\n", "EXEC p;\nGO 1\n");
+        assert_style_only("EXEC p;\nGO 5\n", "EXEC p;\nGO 005\n");
+        // The script's last batch runs at end of input whether or not a plain
+        // GO follows it, so a trailing GO is not a change (but GO 5 is).
+        assert_style_only("SELECT 1;\nSELECT 2;\nGO\n", "SELECT 1;\nSELECT 2;\n");
+        assert_semantic("SELECT 1;\nSELECT 2;\nGO 5\n", "SELECT 1;\nSELECT 2;\n");
+        // A script without GO is one batch: statements keep their depth.
+        assert_eq!(
+            batches("SELECT 1;\nSELECT 2;\n"),
+            ["batch: [select_statement|SELECT, select_statement|SELECT]"]
         );
         // A batch-scoped definition ends at its GO, not at the end of the file.
         assert_eq!(
-            top_level(
+            batches(
                 "CREATE PROCEDURE dbo.p AS\nBEGIN\n    SELECT 1;\n    SELECT 2;\nEND\nGO\nEXEC dbo.p;\n"
             ),
             [
-                "create_or_alter_procedure_statement|dbo.p",
-                "batch_separator|GO",
-                "statement|EXEC dbo.p",
+                "batch: [create_or_alter_procedure_statement|dbo.p]",
+                "batch: [statement|EXEC dbo.p]",
             ]
         );
+        // Batches without statements are not nodes.
+        assert_eq!(
+            batches("GO\n-- c\nGO 3\nSELECT 1;\nGO\n\nGO\n"),
+            ["batch: [select_statement|SELECT]"]
+        );
+        assert!(tree("GO\nGO 2\n")["children"]
+            .as_array()
+            .expect("children")
+            .is_empty());
         // GO inside a literal is data, not a separator.
         assert_eq!(
-            top_level("SELECT 'a\nGO\nb' AS v\n"),
-            ["select_statement|SELECT"]
+            batches("SELECT 'a\nGO\nb' AS v\n"),
+            ["batch: [select_statement|SELECT]"]
+        );
+        // Swapping two statements of a batch is a reorder of its children.
+        let (old, new) = ("SELECT 1;\nSELECT 2;\nGO\n", "SELECT 2;\nSELECT 1;\nGO\n");
+        assert_semantic(old, new);
+        let mut sorted_old = projection(old);
+        let mut sorted_new = projection(new);
+        sorted_old.sort();
+        sorted_new.sort();
+        assert_eq!(sorted_old, sorted_new, "same nodes, different order");
+    }
+
+    /// Byte offset of a 0-based (line, byte col), as core's ledger computes it.
+    fn byte_offset(source: &str, line: u64, col: u64) -> usize {
+        source
+            .split('\n')
+            .take(line as usize)
+            .map(|l| l.len() + 1)
+            .sum::<usize>()
+            + col as usize
+    }
+
+    /// Core's parser-fidelity rule (external_ledger.judge_parse `units`): the
+    /// root's children are the statements, except that a node spanning more
+    /// than one reference statement start is a grouping container and is
+    /// replaced by its own children, recursively.
+    fn judge_units(source: &str, reference_starts: &[usize]) -> Vec<usize> {
+        fn units(
+            source: &str,
+            starts: &[usize],
+            nodes: &[serde_json::Value],
+            out: &mut Vec<usize>,
+        ) {
+            for node in nodes {
+                let p = &node["position"];
+                let get = |k: &str| p[k].as_u64().expect(k);
+                let lo = byte_offset(source, get("start_line"), get("start_col"));
+                let hi = byte_offset(source, get("end_line"), get("end_col"));
+                let inside = starts.iter().filter(|&&s| lo <= s && s < hi).count();
+                let kids = node["children"].as_array().expect("children");
+                if inside > 1 && !kids.is_empty() {
+                    units(source, starts, kids, out);
+                } else {
+                    out.push(lo);
+                }
+            }
+        }
+        let tree = tree(source);
+        let mut out = Vec::new();
+        units(
+            source,
+            reference_starts,
+            tree["children"].as_array().expect("children"),
+            &mut out,
+        );
+        out
+    }
+
+    /// Shaped like ScriptDom's SelectStatementTests160.sql (core#336): a
+    /// leading comment, twelve statements with and without `;`, a comment in
+    /// the middle, and a trailing `GO` without a final newline.
+    const SELECT_160_SHAPE: &str = "-- Test Where using IS [NOT] DISTINCT FROM\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS NOT DISTINCT FROM 1;\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS DISTINCT FROM 1;\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS NOT DISTINCT FROM NULL;\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS DISTINCT FROM NULL;\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS NOT NULL;\n\
+        SELECT a.n, b.id FROM a, b WHERE a.id IS NULL;\n\
+        \n\
+        -- with a subquery\n\
+        SELECT a.n FROM a WHERE a.n IS DISTINCT FROM SOME (SELECT b.n FROM b)\n\
+        SELECT a.n FROM a WHERE a.n IS DISTINCT FROM ANY (SELECT b.n FROM b)\n\
+        SELECT a.n FROM a WHERE a.n IS DISTINCT FROM ALL (SELECT b.n FROM b)\n\
+        \n\
+        SELECT a.n FROM a WHERE a.n IS NOT DISTINCT FROM SOME (SELECT b.n FROM b)\n\
+        SELECT a.n FROM a WHERE a.n IS NOT DISTINCT FROM ANY (SELECT b.n FROM b)\n\
+        SELECT a.n FROM a WHERE a.n IS NOT DISTINCT FROM ALL (SELECT b.n FROM b)\n\
+        GO";
+
+    /// Reference statement starts: every line-initial `SELECT`.
+    fn line_initial_selects(source: &str) -> Vec<usize> {
+        let mut starts = Vec::new();
+        let mut offset = 0;
+        for line in source.split('\n') {
+            if line.starts_with("SELECT") {
+                starts.push(offset);
+            }
+            offset += line.len() + 1;
+        }
+        starts
+    }
+
+    #[test]
+    fn trailing_go_is_not_a_statement_by_the_core_judge() {
+        let reference = line_initial_selects(SELECT_160_SHAPE);
+        assert_eq!(reference.len(), 12);
+        // Exactly the 12 reference statements, none at the GO.
+        assert_eq!(judge_units(SELECT_160_SHAPE, &reference), reference);
+        let whole = tree(SELECT_160_SHAPE);
+        let batch = &whole["children"][0];
+        assert_eq!(whole["children"].as_array().map(Vec::len), Some(1));
+        assert_eq!(batch["children"].as_array().map(Vec::len), Some(12));
+        // The batch starts at its first statement, not at the comment, and
+        // ends at the end of its GO line.
+        let p = &batch["position"];
+        assert_eq!(
+            (p["start_line"].as_u64(), p["start_col"].as_u64()),
+            (Some(1), Some(0))
+        );
+        assert_eq!(
+            (p["end_line"].as_u64(), p["end_col"].as_u64()),
+            (Some(16), Some(2))
+        );
+
+        // A GO between statements splits the batch; the judge still sees 12.
+        let split =
+            SELECT_160_SHAPE.replacen("\n\n-- with a subquery", "\nGO\n-- with a subquery", 1);
+        let split_reference = line_initial_selects(&split);
+        assert_eq!(split_reference.len(), 12);
+        assert_eq!(judge_units(&split, &split_reference), split_reference);
+        assert_eq!(
+            tree(&split)["children"].as_array().map(Vec::len),
+            Some(2),
+            "two batches"
+        );
+        // Removing that GO is a semantic change.
+        assert_semantic(&split, SELECT_160_SHAPE);
+
+        // A one-statement batch is itself a unit and starts at the statement.
+        let single = "-- lead\nSELECT 1\nGO\n\n-- next\nSELECT 2;\nGO\n";
+        let reference = line_initial_selects(single);
+        assert_eq!(judge_units(single, &reference), reference);
+    }
+
+    #[test]
+    fn leading_byte_order_mark_is_not_part_of_the_first_statement() {
+        // ScriptDom's ShiftOperatorTests160.sql starts with a UTF-8 BOM; the
+        // reference statement starts after it (byte 3).
+        let src = "\u{feff}SELECT 1 << 1 >> 1\nGO\n\nSELECT c1 FROM t1\nGO\n";
+        let reference = vec![3, line_initial_selects(src)[0]];
+        assert_eq!(judge_units(src, &reference), reference);
+        assert_eq!(
+            statements(src),
+            ["select_statement|SELECT", "select_statement|SELECT"]
+        );
+        assert_eq!(
+            labels_of(src, "select_clause"),
+            ["1 << 1 >> 1", "c1 FROM t1"]
+        );
+        // A BOM is encoding, not content.
+        assert_style_only(src, &src['\u{feff}'.len_utf8()..]);
+        // A BOM-prefixed GO line is still a separator.
+        assert_eq!(
+            batches("\u{feff}GO\nSELECT 1\n"),
+            ["batch: [select_statement|SELECT]"]
         );
     }
 
@@ -1791,7 +2053,7 @@ mod tests {
     fn consecutive_statements_are_separate_top_level_nodes() {
         // Exact shape from the issue: two statements, not two select_clauses.
         assert_eq!(
-            top_level("SELECT 1;\nSELECT 2;"),
+            statements("SELECT 1;\nSELECT 2;"),
             ["select_statement|SELECT", "select_statement|SELECT"]
         );
         assert_eq!(
@@ -1800,12 +2062,13 @@ mod tests {
         );
         // Several statements on one line; the second starts after the `;`.
         let same_line = tree("SELECT 1; SELECT 2;");
+        let same_line = &same_line["children"][0];
         assert_eq!(same_line["children"].as_array().map(Vec::len), Some(2));
         assert_eq!(same_line["children"][1]["position"]["start_col"], 10);
         // Without semicolons, a statement keyword at the start of a line
         // begins the next statement.
         assert_eq!(
-            top_level(
+            statements(
                 "DECLARE @x int\nSET @x = 1\nSELECT @x\nFROM t\nWHERE a = @x\n\
                  UPDATE t\nSET a = 1\nWHERE b = 2\nDELETE FROM t WHERE a = 2\n"
             ),
@@ -1870,7 +2133,7 @@ mod tests {
                 vec!["statement|IF UPDATE(a)", "statement|PRINT 2"],
             ),
         ] {
-            assert_eq!(top_level(source), expected, "{source}");
+            assert_eq!(statements(source), expected, "{source}");
         }
     }
 
