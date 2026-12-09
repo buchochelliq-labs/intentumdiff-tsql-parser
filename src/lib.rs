@@ -1319,6 +1319,33 @@ export!(TsqlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        TsqlParser::process(source.to_string(), "tsql".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        TsqlParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.tsql", "", "tsql"),
+            ("example.sql", "DECLARE @x INT;\nGO\n", "tsql"),
+            ("example.sql", "", ""),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "tsql",
+        language_ids: ["tsql"],
+        samples: [
+            &TsqlParser::example("tsql".to_string()).old,
+            &TsqlParser::example("tsql".to_string()).new,
+        ],
+        exported_grammar_id: TsqlParser::grammar_id,
+        exported_language_ids: TsqlParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
