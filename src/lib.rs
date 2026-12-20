@@ -450,8 +450,10 @@ fn clause_label(lines: &[&SourceLine], node_type: &str) -> String {
                 }
             }
         }
-        // A trailing list comma is layout, but not one inside an open literal.
-        let text = if line.ends_in_quote {
+        // A comma ending a line inside the clause separates list items across lines
+        // (`SELECT\n    u.id,\n    u.name`), so it stays and the items still split; only a
+        // trailing comma on the clause's last line is layout. Never one inside an open literal.
+        let text = if line.ends_in_quote || n + 1 < lines.len() {
             text.as_str()
         } else {
             text.trim_end_matches(',')
@@ -1539,7 +1541,8 @@ mod tests {
         let src = "SELECT\n    joined_at,\n    fromage\nFROM t\n";
         assert!(labels_of(src, "join_clause").is_empty());
         assert_eq!(labels_of(src, "from_clause"), vec!["t"]);
-        assert_eq!(labels_of(src, "select_clause"), vec!["joined_at fromage"]);
+        assert_eq!(labels_of(src, "select_clause"), vec!["joined_at, fromage"]);
+        assert_eq!(labels_of(src, "select_item"), vec!["joined_at", "fromage"]);
     }
 
     #[test]
@@ -1775,6 +1778,18 @@ mod tests {
         // Blank and `GO` lines inside the literal are content, not layout.
         assert_semantic("SELECT 'a\n\nb' AS v\n", "SELECT 'a\nb' AS v\n");
         assert_semantic("SELECT 'a\nGO\nb' AS v\n", "SELECT 'a\nb' AS v\n");
+    }
+
+    /// Playground sweep: a select list written one item per line came out as ONE select_item
+    /// (`u.id u.name COUNT(o.id) AS order_count`) because each line's comma was dropped.
+    #[test]
+    fn multi_line_select_list_keeps_one_item_per_column() {
+        let source = "SELECT\n    u.id,\n    u.name,\n    COUNT(o.id) AS order_count\nFROM users u\nGROUP BY u.id,\n    u.name\n";
+        assert_eq!(
+            labels_of(source, "select_item"),
+            vec!["u.id", "u.name", "COUNT(o.id) AS order_count"]
+        );
+        assert_eq!(labels_of(source, "group_by_clause"), vec!["u.id, u.name"]);
     }
 
     #[test]
