@@ -286,6 +286,8 @@ fn split_select_list(label: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut quote: Option<char> = None;
     let mut start = 0;
+    // Commas inside a call (`COALESCE(a, b)`) separate arguments, not columns.
+    let mut depth = 0usize;
     let mut chars = label.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match quote {
@@ -297,7 +299,9 @@ fn split_select_list(label: &str) -> Vec<&str> {
                 }
             }
             Some(_) => {}
-            None if c == ',' => {
+            None if c == '(' => depth += 1,
+            None if c == ')' => depth = depth.saturating_sub(1),
+            None if c == ',' && depth == 0 => {
                 items.push(label[start..i].trim());
                 start = i + 1;
             }
@@ -1790,6 +1794,23 @@ mod tests {
             vec!["u.id", "u.name", "COUNT(o.id) AS order_count"]
         );
         assert_eq!(labels_of(source, "group_by_clause"), vec!["u.id, u.name"]);
+    }
+
+    /// Codex review on #12: a call's argument comma is not a column separator, on one line
+    /// or across lines.
+    #[test]
+    fn commas_inside_calls_do_not_split_select_items() {
+        assert_eq!(
+            labels_of(
+                "SELECT\n    COALESCE(a,\n    b) AS value,\n    c\nFROM t\n",
+                "select_item"
+            ),
+            vec!["COALESCE(a, b) AS value", "c"]
+        );
+        assert_eq!(
+            labels_of("SELECT COALESCE(a, b) AS v, c\n", "select_item"),
+            vec!["COALESCE(a, b) AS v", "c"]
+        );
     }
 
     #[test]
