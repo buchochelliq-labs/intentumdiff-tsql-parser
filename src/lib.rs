@@ -217,8 +217,9 @@ fn quote_close(c: char) -> Option<char> {
 /// trailing `;` is removed. Inside them every character is literal content
 /// and is copied verbatim (a doubled delimiter `''`, `""`, `]]` is an escape
 /// and does not close). `quote` carries an unterminated literal across lines.
-/// Reserved words are upper-cased: `select` and `SELECT` are one keyword.
-fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
+/// Reserved words are upper-cased: `select` and `SELECT` are one keyword. `declares` says the
+/// statement declares columns or variables, so type names are too.
+fn normalize_line(code: &str, quote: &mut Option<char>, declares: bool) -> String {
     let mut out = String::with_capacity(code.len());
     // Where the word being read starts in `out`.
     let mut word_start = None;
@@ -241,7 +242,7 @@ fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
                 protected = out.len();
             }
             None if c.is_whitespace() => {
-                fold_word(&mut out, &mut word_start, None);
+                fold_word(&mut out, &mut word_start, None, declares);
                 pending_space = true;
             }
             None => {
@@ -252,7 +253,7 @@ fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
                 if is_word_char(c) {
                     word_start.get_or_insert(out.len());
                 } else {
-                    fold_word(&mut out, &mut word_start, Some(c));
+                    fold_word(&mut out, &mut word_start, Some(c), declares);
                 }
                 out.push(c);
                 if let Some(close) = quote_close(c) {
@@ -262,30 +263,52 @@ fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
             }
         }
     }
-    fold_word(&mut out, &mut word_start, None);
+    fold_word(&mut out, &mut word_start, None, declares);
     while out.len() > protected && (out.ends_with(';') || out.ends_with(' ')) {
         out.pop();
     }
     out
 }
 
-/// Upper-case the word ending `out` when it is a keyword, and forget it. `next` is the character
-/// right after it. `t.name` and `@name` are never keywords.
-fn fold_word(out: &mut String, word_start: &mut Option<usize>, next: Option<char>) {
+/// Upper-case the word ending `out` when it is a keyword, a type or a built-in function, and
+/// forget it. `next` is the character right after it. `t.name` and `@name` are never keywords.
+fn fold_word(out: &mut String, word_start: &mut Option<usize>, next: Option<char>, declares: bool) {
     let Some(start) = word_start.take() else {
         return;
     };
     let upper = out[start..].to_ascii_uppercase();
-    if !out[..start].ends_with('.')
-        && (KEYWORDS.contains(&upper.as_str())
-            || (next == Some('(') && FUNCTIONS.contains(&upper.as_str())))
+    let word = upper.as_str();
+    let before = &out[..start];
+    if !before.ends_with('.')
+        && (KEYWORDS.contains(&word)
+            || (declares && TYPES.contains(&word) && is_type_position(before))
+            || (next == Some('(') && FUNCTIONS.contains(&word) && !names_a_table(before)))
     {
         out.replace_range(start.., &upper);
     }
 }
 
-/// Reserved words, which no unquoted name can be, plus the type names and clause words that
-/// scripts write in either case. `DATE`, `TIME` and `TEXT` are left out: they name columns too.
+fn last_word(text: &str) -> &str {
+    let text = text.trim_end();
+    &text[text.trim_end_matches(is_word_char).len()..]
+}
+
+/// In a declaration, a type follows the name it belongs to: `id INT`, `[id] INT`, `@id INT`.
+fn is_type_position(before: &str) -> bool {
+    let word = last_word(before);
+    if word.is_empty() {
+        before.trim_end().ends_with([']', '"'])
+    } else {
+        !KEYWORDS.contains(&word)
+    }
+}
+
+/// `INSERT INTO Rank(a)` names a table; it does not call RANK.
+fn names_a_table(before: &str) -> bool {
+    ["INTO", "TABLE", "REFERENCES", "WITH", "ON", "FROM", "JOIN"].contains(&last_word(before))
+}
+
+/// Reserved words, which no unquoted name can be.
 #[rustfmt::skip]
 const KEYWORDS: &[&str] = &[
     "ADD", "ALL", "ALTER", "AND", "ANY", "APPLY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN",
@@ -309,6 +332,11 @@ const KEYWORDS: &[&str] = &[
     "TRIGGER", "TRUNCATE", "TRY_CONVERT", "TSEQUAL", "UNION", "UNIQUE", "UNPIVOT", "UPDATE",
     "UPDATETEXT", "USE", "USER", "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE",
     "WITH", "WITHIN", "WRITETEXT",
+];
+
+/// Type names. They are not reserved, so a column can be called `varchar`: see `is_type_position`.
+#[rustfmt::skip]
+const TYPES: &[&str] = &[
     "BIGINT", "BIT", "CHAR", "DATETIME", "DATETIME2", "DECIMAL", "FLOAT", "INT", "NCHAR", "NUMERIC",
     "NVARCHAR", "SMALLINT", "TINYINT", "UNIQUEIDENTIFIER", "VARBINARY", "VARCHAR",
 ];
@@ -332,7 +360,7 @@ fn lines(source: &str) -> Vec<SourceLine> {
         .enumerate()
         .map(|(i, (text, code))| {
             let starts_in_quote = quote.is_some();
-            let trimmed = normalize_line(code, &mut quote);
+            let trimmed = normalize_line(code, &mut quote, false);
             SourceLine {
                 number: i as u32,
                 col: 0,
@@ -1175,7 +1203,11 @@ fn slice_lines(
 ) -> Vec<SourceLine> {
     let mut quote = None;
     let mut out = Vec::new();
-    let mut splitter = ClauseSplitter::new(&code_lines[start.0][start.1..]);
+    let statement = &code_lines[start.0][start.1..];
+    let declares = [&["CREATE", "TABLE"][..], &["ALTER", "TABLE"], &["DECLARE"]]
+        .iter()
+        .any(|words| keyword_prefix(statement, words).is_some());
+    let mut splitter = ClauseSplitter::new(statement);
     for line_no in start.0..=end.0.min(src_lines.len().saturating_sub(1)) {
         let text = src_lines[line_no];
         if line_no == end.0 && end.1 == 0 && line_no > start.0 {
@@ -1194,7 +1226,7 @@ fn slice_lines(
         let mut from = 0;
         for cut in cuts {
             let starts_in_quote = quote.is_some();
-            let trimmed = normalize_line(&code[from..cut], &mut quote);
+            let trimmed = normalize_line(&code[from..cut], &mut quote, declares);
             let piece = &text[lo + from..lo + cut];
             // The space before the next clause is layout; the rest of the line is kept as it is.
             let piece = if cut < code.len() {
@@ -1269,11 +1301,15 @@ impl ClauseSplitter {
         let mut i = 0;
         while let Some(c) = code[i..].chars().next() {
             if let Some(close) = self.quote {
-                // A doubled delimiter closes and reopens, which ends in the same state.
-                if c == close {
-                    self.quote = None;
-                }
                 i += c.len_utf8();
+                if c == close {
+                    // A doubled delimiter is a literal one.
+                    if code[i..].starts_with(close) {
+                        i += close.len_utf8();
+                    } else {
+                        self.quote = None;
+                    }
+                }
             } else if is_word_char(c) {
                 let rest = &code[i..];
                 let mut len = rest.find(|c| !is_word_char(c)).unwrap_or(rest.len());
@@ -2430,7 +2466,8 @@ mod tests {
             ("INSERT INTO t (a, b) VALUES (1, 'Two');", "insert into t (a, b) -- x\n  values (1, 'Two');"),
             ("UPDATE t SET a = 1 FROM t WHERE id = 7;", "UPDATE t\n  SET a = 1 /* n */\n  FROM t\n  WHERE id = 7;"),
             ("DELETE FROM t WHERE id IN (1, 2);", "delete from t\nwhere id in (1, 2);"),
-            ("CREATE TABLE t (id INT NOT NULL);", "create table t (id int not null);"),
+            ("CREATE TABLE t (id INT, [n] VARCHAR(9));", "create table t (id int, [n] varchar(9));"),
+            ("DECLARE @x INT;", "declare @x int;"),
         ] {
             assert_eq!(outline(old), outline(new), "{old}\n{new}");
         }
@@ -2448,6 +2485,17 @@ mod tests {
             ),
             ("SELECT dbo.max(a) FROM t;", "SELECT dbo.MAX(a) FROM t;"),
             ("SELECT @from FROM t;", "SELECT @FROM FROM t;"),
+            (
+                "SELECT [a]] GROUP BY x] FROM t;",
+                "SELECT [a]] GROUP  BY x] FROM t;",
+            ),
+            ("SELECT varchar FROM t;", "SELECT VARCHAR FROM t;"),
+            ("SELECT a int FROM t;", "SELECT a INT FROM t;"),
+            ("CREATE TABLE t (bit INT);", "CREATE TABLE t (BIT INT);"),
+            (
+                "INSERT INTO rank(a) VALUES (1);",
+                "INSERT INTO RANK(a) VALUES (1);",
+            ),
         ] {
             assert_ne!(outline(old), outline(new), "{old} / {new}");
         }
