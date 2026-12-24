@@ -217,8 +217,11 @@ fn quote_close(c: char) -> Option<char> {
 /// trailing `;` is removed. Inside them every character is literal content
 /// and is copied verbatim (a doubled delimiter `''`, `""`, `]]` is an escape
 /// and does not close). `quote` carries an unterminated literal across lines.
+/// Reserved words are upper-cased: `select` and `SELECT` are one keyword.
 fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
     let mut out = String::with_capacity(code.len());
+    // Where the word being read starts in `out`.
+    let mut word_start = None;
     // Byte length of `out` that is literal content and must not be trimmed.
     let mut protected = 0;
     let mut pending_space = false;
@@ -237,12 +240,20 @@ fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
                 }
                 protected = out.len();
             }
-            None if c.is_whitespace() => pending_space = true,
+            None if c.is_whitespace() => {
+                fold_word(&mut out, &mut word_start, None);
+                pending_space = true;
+            }
             None => {
                 if pending_space && !out.is_empty() {
                     out.push(' ');
                 }
                 pending_space = false;
+                if is_word_char(c) {
+                    word_start.get_or_insert(out.len());
+                } else {
+                    fold_word(&mut out, &mut word_start, Some(c));
+                }
                 out.push(c);
                 if let Some(close) = quote_close(c) {
                     *quote = Some(close);
@@ -251,11 +262,66 @@ fn normalize_line(code: &str, quote: &mut Option<char>) -> String {
             }
         }
     }
+    fold_word(&mut out, &mut word_start, None);
     while out.len() > protected && (out.ends_with(';') || out.ends_with(' ')) {
         out.pop();
     }
     out
 }
+
+/// Upper-case the word ending `out` when it is a keyword, and forget it. `next` is the character
+/// right after it. `t.name` and `@name` are never keywords.
+fn fold_word(out: &mut String, word_start: &mut Option<usize>, next: Option<char>) {
+    let Some(start) = word_start.take() else {
+        return;
+    };
+    let upper = out[start..].to_ascii_uppercase();
+    if !out[..start].ends_with('.')
+        && (KEYWORDS.contains(&upper.as_str())
+            || (next == Some('(') && FUNCTIONS.contains(&upper.as_str())))
+    {
+        out.replace_range(start.., &upper);
+    }
+}
+
+/// Reserved words, which no unquoted name can be, plus the type names and clause words that
+/// scripts write in either case. `DATE`, `TIME` and `TEXT` are left out: they name columns too.
+#[rustfmt::skip]
+const KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "AND", "ANY", "APPLY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN",
+    "BETWEEN", "BREAK", "BROWSE", "BULK", "BY", "CASCADE", "CASE", "CHECK", "CHECKPOINT", "CLOSE",
+    "CLUSTERED", "COALESCE", "COLLATE", "COLUMN", "COMMIT", "COMPUTE", "CONSTRAINT", "CONTAINS",
+    "CONTAINSTABLE", "CONTINUE", "CONVERT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE",
+    "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR", "DATABASE", "DBCC", "DEALLOCATE",
+    "DECLARE", "DEFAULT", "DELETE", "DENY", "DESC", "DISK", "DISTINCT", "DISTRIBUTED", "DOUBLE",
+    "DROP", "DUMP", "ELSE", "END", "ERRLVL", "ESCAPE", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "EXIT",
+    "EXTERNAL", "FETCH", "FILE", "FILLFACTOR", "FOR", "FOREIGN", "FREETEXT", "FREETEXTTABLE", "FROM",
+    "FULL", "FUNCTION", "GOTO", "GRANT", "GROUP", "HAVING", "HOLDLOCK", "IDENTITY",
+    "IDENTITY_INSERT", "IDENTITYCOL", "IF", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO",
+    "IS", "JOIN", "KEY", "KILL", "LEFT", "LIKE", "LINENO", "LOAD", "MERGE", "NATIONAL", "NOCHECK",
+    "NONCLUSTERED", "NOT", "NULL", "NULLIF", "OF", "OFF", "OFFSETS", "ON", "OPEN", "OPENDATASOURCE",
+    "OPENQUERY", "OPENROWSET", "OPENXML", "OPTION", "OR", "ORDER", "OUTER", "OVER", "PERCENT",
+    "PIVOT", "PLAN", "PRECISION", "PRIMARY", "PRINT", "PROC", "PROCEDURE", "PUBLIC", "RAISERROR",
+    "READ", "READTEXT", "RECONFIGURE", "REFERENCES", "REPLICATION", "RESTORE", "RESTRICT", "RETURN",
+    "REVERT", "REVOKE", "RIGHT", "ROLLBACK", "ROWCOUNT", "ROWGUIDCOL", "RULE", "SAVE", "SCHEMA",
+    "SECURITYAUDIT", "SELECT", "SESSION_USER", "SET", "SETUSER", "SHUTDOWN", "SOME", "STATISTICS",
+    "SYSTEM_USER", "TABLE", "TABLESAMPLE", "TEXTSIZE", "THEN", "TO", "TOP", "TRAN", "TRANSACTION",
+    "TRIGGER", "TRUNCATE", "TRY_CONVERT", "TSEQUAL", "UNION", "UNIQUE", "UNPIVOT", "UPDATE",
+    "UPDATETEXT", "USE", "USER", "VALUES", "VARYING", "VIEW", "WAITFOR", "WHEN", "WHERE", "WHILE",
+    "WITH", "WITHIN", "WRITETEXT",
+    "BIGINT", "BIT", "CHAR", "DATETIME", "DATETIME2", "DECIMAL", "FLOAT", "INT", "NCHAR", "NUMERIC",
+    "NVARCHAR", "SMALLINT", "TINYINT", "UNIQUEIDENTIFIER", "VARBINARY", "VARCHAR",
+];
+
+/// Built-in functions, whose names compare without letter case. Only before `(`.
+#[rustfmt::skip]
+const FUNCTIONS: &[&str] = &[
+    "ABS", "AVG", "CAST", "CEILING", "CHARINDEX", "CONCAT", "COUNT", "COUNT_BIG", "DATEADD",
+    "DATEDIFF", "DATENAME", "DATEPART", "DAY", "DENSE_RANK", "FLOOR", "FORMAT", "GETDATE",
+    "GETUTCDATE", "IIF", "ISNULL", "LAG", "LEAD", "LEN", "LOWER", "LTRIM", "MAX", "MIN", "MONTH",
+    "NEWID", "NTILE", "RANK", "REPLACE", "ROUND", "ROW_NUMBER", "RTRIM", "SCOPE_IDENTITY",
+    "STRING_AGG", "STUFF", "SUBSTRING", "SUM", "SYSDATETIME", "TRIM", "TRY_CAST", "UPPER", "YEAR",
+];
 
 fn lines(source: &str) -> Vec<SourceLine> {
     let code = strip_comments(source);
@@ -1109,6 +1175,7 @@ fn slice_lines(
 ) -> Vec<SourceLine> {
     let mut quote = None;
     let mut out = Vec::new();
+    let mut splitter = ClauseSplitter::new(&code_lines[start.0][start.1..]);
     for line_no in start.0..=end.0.min(src_lines.len().saturating_sub(1)) {
         let text = src_lines[line_no];
         if line_no == end.0 && end.1 == 0 && line_no > start.0 {
@@ -1121,18 +1188,120 @@ fn slice_lines(
             // Cut before the next statement on the same line: the gap is layout.
             hi = lo + text[lo..hi].trim_end().len();
         }
-        let starts_in_quote = quote.is_some();
-        let trimmed = normalize_line(&code_lines[line_no][lo..hi], &mut quote);
-        out.push(SourceLine {
-            number: line_no as u32,
-            col: lo as u32,
-            text: text[lo..hi].to_string(),
-            trimmed,
-            starts_in_quote,
-            ends_in_quote: quote.is_some(),
-        });
+        let code = &code_lines[line_no][lo..hi];
+        let mut cuts = splitter.cuts(code);
+        cuts.push(code.len());
+        let mut from = 0;
+        for cut in cuts {
+            let starts_in_quote = quote.is_some();
+            let trimmed = normalize_line(&code[from..cut], &mut quote);
+            let piece = &text[lo + from..lo + cut];
+            // The space before the next clause is layout; the rest of the line is kept as it is.
+            let piece = if cut < code.len() {
+                piece.trim_end()
+            } else {
+                piece
+            };
+            out.push(SourceLine {
+                number: line_no as u32,
+                col: (lo + from) as u32,
+                text: piece.to_string(),
+                trimmed,
+                starts_in_quote,
+                ends_in_quote: quote.is_some(),
+            });
+            from = cut;
+        }
     }
     out
+}
+
+/// Finds where a clause starts in the middle of a line, so that `SELECT a FROM t` on one line and
+/// on two give the same nodes. Clauses inside parentheses belong to the text around them.
+struct ClauseSplitter {
+    /// Routine bodies keep one node per source line.
+    enabled: bool,
+    quote: Option<char>,
+    depth: usize,
+    /// The word before the current position, upper-cased.
+    previous: String,
+}
+
+/// Clauses that start a node of their own in INSERT, UPDATE and DELETE statements.
+const DML_CLAUSES: &[&[&str]] = &[&["SET"], &["VALUES"]];
+
+impl ClauseSplitter {
+    fn new(statement: &str) -> Self {
+        let verbs = [&["SELECT"], &["INSERT"], &["UPDATE"], &["DELETE"]];
+        Self {
+            enabled: verbs
+                .iter()
+                .any(|verb| keyword_prefix(statement, *verb).is_some()),
+            quote: None,
+            depth: 0,
+            previous: String::new(),
+        }
+    }
+
+    /// Byte length of the clause keywords `text` starts with, if it starts a clause here.
+    fn clause_at(&self, text: &str) -> Option<usize> {
+        // `DELETE FROM t` and `a IS DISTINCT FROM b` are not FROM clauses.
+        if matches!(self.previous.as_str(), "DELETE" | "DISTINCT")
+            && keyword_prefix(text, &["FROM"]).is_some()
+        {
+            return None;
+        }
+        join_prefix(text).map(|(len, _)| len).or_else(|| {
+            CLAUSES
+                .iter()
+                .map(|(_, words)| *words)
+                .chain(DML_CLAUSES.iter().copied())
+                .find_map(|words| keyword_prefix(text, words))
+        })
+    }
+
+    /// Offsets in `code`, the next line of the statement, where a clause starts after other code.
+    fn cuts(&mut self, code: &str) -> Vec<usize> {
+        let mut cuts = Vec::new();
+        if !self.enabled {
+            return cuts;
+        }
+        let mut i = 0;
+        while let Some(c) = code[i..].chars().next() {
+            if let Some(close) = self.quote {
+                // A doubled delimiter closes and reopens, which ends in the same state.
+                if c == close {
+                    self.quote = None;
+                }
+                i += c.len_utf8();
+            } else if is_word_char(c) {
+                let rest = &code[i..];
+                let mut len = rest.find(|c| !is_word_char(c)).unwrap_or(rest.len());
+                let word = rest[..len].to_uppercase();
+                if self.depth == 0 && !code[..i].ends_with('.') {
+                    if let Some(keywords) = self.clause_at(rest) {
+                        if !code[..i].trim().is_empty() {
+                            cuts.push(i);
+                        }
+                        len = keywords;
+                    }
+                }
+                self.previous = word;
+                i += len;
+            } else {
+                match c {
+                    '(' => self.depth += 1,
+                    ')' => self.depth = self.depth.saturating_sub(1),
+                    _ => self.quote = quote_close(c),
+                }
+                if !c.is_whitespace() {
+                    self.previous.clear();
+                }
+                i += c.len_utf8();
+            }
+        }
+        cuts
+    }
 }
 
 /// Exact end of the source: the row is the number of LFs and the column the
@@ -1613,9 +1782,11 @@ mod tests {
     fn unmodeled_statements_are_kept_conservatively() {
         let old = "-- update\nUPDATE users SET active = 1 WHERE id = 7;\n";
         let new = "-- update\nUPDATE users SET active = 0 WHERE id = 7;\n";
+        assert_eq!(labels_of(old, "statement"), vec!["UPDATE users"]);
+        // Each clause is kept, on a line of its own or not.
         assert_eq!(
-            labels_of(old, "statement"),
-            vec!["UPDATE users SET active = 1 WHERE id = 7"]
+            labels_of(old, "statement_line"),
+            vec!["SET active = 1", "WHERE id = 7"]
         );
         assert_ne!(projection(old), projection(new));
     }
@@ -2099,10 +2270,7 @@ mod tests {
             statements(src),
             ["select_statement|SELECT", "select_statement|SELECT"]
         );
-        assert_eq!(
-            labels_of(src, "select_clause"),
-            ["1 << 1 >> 1", "c1 FROM t1"]
-        );
+        assert_eq!(labels_of(src, "select_clause"), ["1 << 1 >> 1", "c1"]);
         // A BOM is encoding, not content.
         assert_style_only(src, &src['\u{feff}'.len_utf8()..]);
         // A BOM-prefixed GO line is still a separator.
@@ -2136,11 +2304,11 @@ mod tests {
                  UPDATE t\nSET a = 1\nWHERE b = 2\nDELETE FROM t WHERE a = 2\n"
             ),
             [
-                "statement|DECLARE @x int",
+                "statement|DECLARE @x INT",
                 "statement|SET @x = 1",
                 "select_statement|SELECT",
                 "statement|UPDATE t",
-                "statement|DELETE FROM t WHERE a = 2",
+                "statement|DELETE FROM t",
             ]
         );
         // Moving a statement is visible at statement level.
@@ -2234,5 +2402,89 @@ mod tests {
             let tree: serde_json::Value = serde_json::from_str(&out).expect("json");
             walk(&tree, &mut std::collections::HashSet::new());
         }
+    }
+
+    /// Every node's type and label, without positions.
+    fn outline(source: &str) -> Vec<(String, String)> {
+        fn walk(node: &SemanticNode, out: &mut Vec<(String, String)>) {
+            out.push((node.node_type.clone(), node.label.clone()));
+            node.children.iter().for_each(|child| walk(child, out));
+        }
+        let mut out = Vec::new();
+        walk(&parse_source(source), &mut out);
+        out
+    }
+
+    /// core#382: these edits change how a script is written, not what it does.
+    #[test]
+    fn keyword_case_comments_and_clause_line_breaks_do_not_change_the_tree() {
+        for (old, new) in [
+            (
+                "SELECT a, b AS n FROM t WHERE c = 'X' AND d IS NOT NULL ORDER BY a DESC;",
+                "select a, b as n from t where c = 'X' and d is not null order by a desc;",
+            ),
+            (
+                "SELECT c.name, COUNT(*) FROM c LEFT JOIN o ON o.id = c.id GROUP BY c.name HAVING COUNT(*) > 2;",
+                "SELECT c.name, count(*)\nFROM c\nLEFT JOIN o ON o.id = c.id\nGROUP BY c.name\nHAVING COUNT(*) > 2;",
+            ),
+            ("INSERT INTO t (a, b) VALUES (1, 'Two');", "insert into t (a, b) -- x\n  values (1, 'Two');"),
+            ("UPDATE t SET a = 1 FROM t WHERE id = 7;", "UPDATE t\n  SET a = 1 /* n */\n  FROM t\n  WHERE id = 7;"),
+            ("DELETE FROM t WHERE id IN (1, 2);", "delete from t\nwhere id in (1, 2);"),
+            ("CREATE TABLE t (id INT NOT NULL);", "create table t (id int not null);"),
+        ] {
+            assert_eq!(outline(old), outline(new), "{old}\n{new}");
+        }
+    }
+
+    #[test]
+    fn names_strings_and_nested_clauses_stay_as_written() {
+        for (old, new) in [
+            ("SELECT 'from' FROM t;", "SELECT 'FROM' FROM t;"),
+            ("SELECT [from] FROM t;", "SELECT [FROM] FROM t;"),
+            ("SELECT Abc FROM t;", "SELECT abc FROM t;"),
+            (
+                "SELECT t.[a], x.left FROM t;",
+                "SELECT t.[a], x.LEFT FROM t;",
+            ),
+            ("SELECT dbo.max(a) FROM t;", "SELECT dbo.MAX(a) FROM t;"),
+            ("SELECT @from FROM t;", "SELECT @FROM FROM t;"),
+        ] {
+            assert_ne!(outline(old), outline(new), "{old} / {new}");
+        }
+        let clauses = |source: &str| -> Vec<String> {
+            let node = &parse_source(source).children[0].children[0];
+            node.children
+                .iter()
+                .map(|c| format!("{} {}", c.node_type, c.label))
+                .collect()
+        };
+        assert_eq!(
+            clauses("SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t WHERE id IN (SELECT id FROM u WHERE x = 1);"),
+            [
+                "select_clause ROW_NUMBER() OVER (ORDER BY a)",
+                "from_clause t",
+                "where_clause id IN (SELECT id FROM u WHERE x = 1)",
+            ]
+        );
+        assert_eq!(
+            clauses("SELECT LEFT(a, 1) FROM t WHERE a IS DISTINCT FROM b;"),
+            [
+                "select_clause LEFT(a, 1)",
+                "from_clause t",
+                "where_clause a IS DISTINCT FROM b"
+            ]
+        );
+    }
+
+    #[test]
+    fn clauses_that_share_a_line_have_their_own_positions() {
+        let source = "SELECT a FROM t  WHERE b = 'é' ORDER BY a;";
+        let select = parse_source(source).children[0].children[0].clone();
+        let text: Vec<&str> = select
+            .children
+            .iter()
+            .map(|c| &source[c.position.start_col as usize..c.position.end_col as usize])
+            .collect();
+        assert_eq!(text, ["SELECT a", "FROM t", "WHERE b = 'é'", "ORDER BY a;"]);
     }
 }
