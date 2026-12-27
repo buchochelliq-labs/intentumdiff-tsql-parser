@@ -52,17 +52,9 @@ struct SourceLine {
     /// The line begins inside a literal/quoted identifier opened on an
     /// earlier line, so even an empty `trimmed` is literal content.
     starts_in_quote: bool,
-    /// The line ends inside a literal/quoted identifier, so the line break
-    /// after it is literal content.
-    ends_in_quote: bool,
 }
 
 impl SourceLine {
-    /// True when the line carries neither code nor literal content.
-    fn is_blank(&self) -> bool {
-        self.trimmed.is_empty() && !self.starts_in_quote
-    }
-
     /// True for a `GO` batch separator line (not a `GO` inside a literal).
     fn is_batch_separator(&self) -> bool {
         !self.starts_in_quote && batch_separator_count(&self.trimmed).is_some()
@@ -367,78 +359,9 @@ fn lines(source: &str) -> Vec<SourceLine> {
                 text: text.to_string(),
                 trimmed,
                 starts_in_quote,
-                ends_in_quote: quote.is_some(),
             }
         })
         .collect()
-}
-
-/// Split a select list on top-level commas; commas inside string literals
-/// and quoted identifiers are data. Whitespace around an item is layout
-/// unless it lies inside an (unterminated) literal.
-fn split_select_list(label: &str) -> Vec<&str> {
-    let mut items = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut start = 0;
-    // Commas inside a call (`COALESCE(a, b)`) separate arguments, not columns.
-    let mut depth = 0usize;
-    let mut chars = label.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match quote {
-            Some(close) if c == close => {
-                if chars.peek().map(|&(_, n)| n) == Some(close) {
-                    chars.next();
-                } else {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None if c == '(' => depth += 1,
-            None if c == ')' => depth = depth.saturating_sub(1),
-            None if c == ',' && depth == 0 => {
-                items.push(label[start..i].trim());
-                start = i + 1;
-            }
-            None => quote = quote_close(c),
-        }
-    }
-    let last = label[start..].trim_start();
-    items.push(if quote.is_some() {
-        last
-    } else {
-        last.trim_end()
-    });
-    items
-}
-
-/// If `text` starts with the keyword sequence `words` (case-insensitive,
-/// separated by whitespace, each word ending at a non-identifier character),
-/// return the byte length of the matched prefix.
-fn keyword_prefix(text: &str, words: &[&str]) -> Option<usize> {
-    let mut pos = 0;
-    for (n, word) in words.iter().enumerate() {
-        if n > 0 {
-            let rest = &text[pos..];
-            let skipped = rest.len() - rest.trim_start().len();
-            if skipped == 0 {
-                return None;
-            }
-            pos += skipped;
-        }
-        let rest = &text[pos..];
-        if rest.len() < word.len()
-            || !rest.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
-        {
-            return None;
-        }
-        pos += word.len();
-        if let Some(c) = text[pos..].chars().next() {
-            if c.is_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '$' {
-                return None;
-            }
-        }
-    }
-    Some(pos)
 }
 
 /// Join operator forms recognised at the start of a clause line. The flavor is
@@ -463,12 +386,6 @@ const JOIN_FORMS: &[&[&str]] = &[
     &["JOIN"],
 ];
 
-fn join_prefix(text: &str) -> Option<(usize, String)> {
-    JOIN_FORMS
-        .iter()
-        .find_map(|words| keyword_prefix(text, words).map(|len| (len, words.join(" "))))
-}
-
 fn clean_name(raw: &str) -> String {
     raw.trim_matches(|c: char| {
         !(c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '.')
@@ -489,20 +406,6 @@ fn object_name(header: &str, keyword: &str) -> String {
     "(anonymous)".to_string()
 }
 
-fn leaf(id: &str, node_type: &str, label: &str, line: &SourceLine) -> SemanticNode {
-    SemanticNodeBuilder::new(
-        id,
-        node_type,
-        label,
-        line.number,
-        line.col,
-        line.number,
-        line.end_col(),
-        "",
-    )
-    .build()
-}
-
 const CLAUSES: &[(&str, &[&str])] = &[
     ("select_clause", &["SELECT"]),
     ("from_clause", &["FROM"]),
@@ -512,263 +415,536 @@ const CLAUSES: &[(&str, &[&str])] = &[
     ("order_by_clause", &["ORDER", "BY"]),
 ];
 
-fn clause_kind(trimmed: &str) -> Option<&'static str> {
-    if join_prefix(trimmed).is_some() {
-        return Some("join_clause");
-    }
-    CLAUSES
-        .iter()
-        .find(|(_, words)| keyword_prefix(trimmed, words).is_some())
-        .map(|(kind, _)| *kind)
+/// Statements nested deeper than this are kept as one flat statement, so that no input can
+/// exhaust the stack or nest the JSON deeper than the host reads.
+const MAX_STATEMENT_DEPTH: usize = 20;
+
+/// The lines a statement is read from, with comments blanked out.
+struct Script<'a> {
+    code: &'a [&'a str],
 }
 
-/// Clause label: the clause body with the leading clause keyword removed
-/// (the node type carries it). For joins the join flavor is semantic and is
-/// kept as the label prefix, e.g. `LEFT JOIN orders o ON o.user_id = u.id`.
-fn clause_label(lines: &[&SourceLine], node_type: &str) -> String {
-    let mut label = String::new();
-    let mut prev_ends_in_quote = false;
-    for (n, line) in lines.iter().enumerate() {
-        // `trimmed` is already normalised, so whitespace right after the
-        // clause keyword is layout; anything at the end is literal content.
-        let mut text = line.trimmed.clone();
-        if n == 0 {
-            if node_type == "join_clause" {
-                if let Some((len, flavor)) = join_prefix(&text) {
-                    let rest = text[len..].trim_start();
-                    text = if rest.is_empty() {
-                        flavor
-                    } else {
-                        format!("{} {}", flavor, rest)
-                    };
-                }
-            } else if let Some((_, words)) = CLAUSES.iter().find(|(kind, _)| *kind == node_type) {
-                if let Some(len) = keyword_prefix(&text, words) {
-                    text = text[len..].trim_start().to_string();
-                }
-            }
-        }
-        // A comma ending a line inside the clause separates list items across lines
-        // (`SELECT\n    u.id,\n    u.name`), so it stays and the items still split; only a
-        // trailing comma on the clause's last line is layout. Never one inside an open literal.
-        let text = if line.ends_in_quote || n + 1 < lines.len() {
-            text.as_str()
-        } else {
-            text.trim_end_matches(',')
-        };
-        if prev_ends_in_quote {
-            // The line break is part of a multi-line literal.
-            label.push('\n');
-            label.push_str(text);
-        } else if !text.is_empty() {
-            if !label.is_empty() {
-                label.push(' ');
-            }
-            label.push_str(text);
-        }
-        prev_ends_in_quote = line.ends_in_quote;
-    }
-    label
-}
-
-fn select_items(id: &str, label: &str, line: &SourceLine) -> Vec<SemanticNode> {
-    split_select_list(label)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, item)| !item.is_empty())
-        .map(|(i, item)| leaf(&format!("{}.{}", id, i), "select_item", item, line))
-        .collect()
-}
-
-fn parse_select_statement(id: &str, source_lines: &[SourceLine]) -> SemanticNode {
-    let nonempty: Vec<&SourceLine> = source_lines
-        .iter()
-        .filter(|line| !line.is_blank() && !line.is_batch_separator())
-        .collect();
-    let first = nonempty
-        .first()
-        .copied()
-        .unwrap_or_else(|| &source_lines[0]);
-    let last = nonempty.last().copied().unwrap_or(first);
-
-    let mut groups: Vec<(&'static str, Vec<&SourceLine>)> = Vec::new();
-    let mut current_kind: Option<&'static str> = None;
-    let mut current_lines: Vec<&SourceLine> = Vec::new();
-
-    for line in &nonempty {
-        if let Some(kind) = clause_kind(&line.trimmed) {
-            if let Some(prev) = current_kind.take() {
-                groups.push((prev, current_lines));
-                current_lines = Vec::new();
-            }
-            current_kind = Some(kind);
-        }
-        current_lines.push(*line);
-    }
-    if let Some(prev) = current_kind {
-        groups.push((prev, current_lines));
-    }
-
-    let mut children = Vec::new();
-    for (i, (node_type, clause_lines)) in groups.iter().enumerate() {
-        let label = clause_label(clause_lines, node_type);
-        let line = clause_lines.first().copied().unwrap_or(first);
-        let clause_id = format!("{}.{}", id, i);
-        let clause_children = if *node_type == "select_clause" {
-            select_items(&clause_id, &label, line)
-        } else {
-            Vec::new()
-        };
-        children.push(
-            SemanticNodeBuilder::new(
-                &clause_id,
-                *node_type,
-                label,
-                line.number,
-                line.col,
-                clause_lines.last().copied().unwrap_or(line).number,
-                clause_lines.last().copied().unwrap_or(line).end_col(),
-                "",
-            )
-            .children(clause_children)
-            .build(),
-        );
-    }
-
-    SemanticNodeBuilder::new(
-        id,
-        "select_statement",
-        "SELECT",
-        first.number,
-        first.col,
-        last.number,
-        last.end_col(),
-        "",
-    )
-    .children(children)
-    .build()
-}
-
-fn parse_routine(
-    id: &str,
-    source_lines: &[SourceLine],
-    node_type: &'static str,
-    keyword: &str,
-) -> SemanticNode {
-    let first = source_lines
-        .iter()
-        .find(|line| !line.is_blank())
-        .unwrap_or(&source_lines[0]);
-    let last = source_lines
-        .iter()
-        .rev()
-        .find(|line| !line.is_blank())
-        .unwrap_or(first);
-    let label = object_name(&first.trimmed, keyword);
-    let children = source_lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| !line.is_blank() && !line.is_batch_separator())
-        .map(|(i, line)| leaf(&format!("{}.{}", id, i), "statement", &line.trimmed, line))
-        .collect();
-    SemanticNodeBuilder::new(
-        id,
-        node_type,
-        label,
-        first.number,
-        first.col,
-        last.number,
-        last.end_col(),
-        "",
-    )
-    .children(children)
-    .build()
-}
-
-/// Unmodeled statements (INSERT, UPDATE, DECLARE, ...) are kept
-/// conservatively: a one-line statement is a `statement` leaf; a longer one is
-/// a `statement` labelled with its first code line, with one `statement_line`
-/// leaf per further code line, so a change to any line is never certified as
-/// formatting.
-fn parse_generic_statement(id: &str, source_lines: &[SourceLine]) -> Option<SemanticNode> {
-    let code: Vec<&SourceLine> = source_lines
-        .iter()
-        .filter(|line| !line.is_blank())
-        .collect();
-    let (first, rest) = code.split_first()?;
-    if rest.is_empty() {
-        return Some(leaf(id, "statement", &first.trimmed, first));
-    }
-    let last = rest.last().copied().unwrap_or(first);
-    let children = rest
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            leaf(
-                &format!("{}.{}", id, i),
-                "statement_line",
-                &line.trimmed,
-                line,
-            )
-        })
-        .collect();
-    Some(
+impl Script<'_> {
+    fn node(
+        &self,
+        id: &str,
+        node_type: &str,
+        label: String,
+        tokens: &[Token],
+        children: Vec<SemanticNode>,
+    ) -> SemanticNode {
+        let (start, end) = (tokens[0].start(), tokens[tokens.len() - 1].end());
         SemanticNodeBuilder::new(
             id,
-            "statement",
-            first.trimmed.clone(),
-            first.number,
-            first.col,
-            last.number,
-            last.end_col(),
+            node_type,
+            label,
+            start.0 as u32,
+            start.1 as u32,
+            end.0 as u32,
+            end.1 as u32,
             "",
         )
         .children(children)
-        .build(),
-    )
+        .build()
+    }
+
+    /// The statements of `tokens`, with ids that continue from `first`.
+    fn statements(
+        &self,
+        id: &str,
+        tokens: &[Token],
+        first: usize,
+        depth: usize,
+    ) -> Vec<SemanticNode> {
+        let starts = statement_starts(tokens);
+        let mut out = Vec::new();
+        for (n, &start) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).copied().unwrap_or(tokens.len());
+            let id = format!("{}.{}", id, first + out.len());
+            out.extend(self.statement(&id, without_terminator(&tokens[start..end]), depth));
+        }
+        out
+    }
+
+    /// Model one statement. Where its lines break makes no difference to the nodes.
+    fn statement(&self, id: &str, tokens: &[Token], depth: usize) -> Option<SemanticNode> {
+        let first = tokens.first()?;
+        if first.is_word("SELECT") {
+            return Some(self.select(id, tokens));
+        }
+        if depth < MAX_STATEMENT_DEPTH {
+            if is_batch_scoped_definition(tokens, 0) {
+                return Some(self.definition(id, tokens, depth));
+            }
+            if first.is_word("IF") || first.is_word("WHILE") || is_block_begin(tokens, 0) {
+                return self.compound(id, tokens, depth);
+            }
+        }
+        let mut parts = self.parts(id, tokens);
+        // The statement is named by its first part.
+        let label = parts.first()?.label.clone();
+        parts.remove(0);
+        Some(self.node(id, "statement", label, tokens, parts))
+    }
+
+    /// A query: its clauses, and the items of its select list.
+    fn select(&self, id: &str, tokens: &[Token]) -> SemanticNode {
+        // Where each clause starts, with its node type and number of keywords.
+        let mut clauses = Vec::new();
+        let mut next = clause_kind(tokens, 0).map(|clause| (0, clause));
+        while let Some((start, (node_type, keywords))) = next {
+            clauses.push((start, node_type, keywords));
+            let last_keyword = start + keywords - 1;
+            next = find_outside(tokens, last_keyword, |i| clause_kind(tokens, i).is_some())
+                .and_then(|i| clause_kind(tokens, i).map(|clause| (i, clause)));
+        }
+        let mut children = Vec::new();
+        for (n, &(start, node_type, keywords)) in clauses.iter().enumerate() {
+            let end = clauses.get(n + 1).map_or(tokens.len(), |next| next.0);
+            let clause_id = format!("{}.{}", id, n);
+            // The node type says which clause it is. The kind of join stays in the label.
+            let body = without_comma(&tokens[start + keywords..end]);
+            let labelled = if node_type == "join_clause" {
+                &tokens[start..end]
+            } else {
+                body
+            };
+            let mut items = Vec::new();
+            if node_type == "select_clause" {
+                let mut from = 0;
+                while from < body.len() {
+                    let to = if body[from].is_punct(',') {
+                        from
+                    } else {
+                        find_outside(body, from, |i| body[i].is_punct(',')).unwrap_or(body.len())
+                    };
+                    let item = &body[from..to];
+                    if !item.is_empty() {
+                        let label = canonical_text(self.code, item, false);
+                        let id = format!("{}.{}", clause_id, items.len());
+                        items.push(self.node(&id, "select_item", label, item, Vec::new()));
+                    }
+                    from = to + 1;
+                }
+            }
+            let label = if matches!(node_type, "from_clause" | "join_clause") {
+                canonical_text(self.code, &without_alias_word(labelled), false)
+            } else {
+                canonical_text(self.code, labelled, false)
+            };
+            children.push(self.node(&clause_id, node_type, label, &tokens[start..end], items));
+        }
+        self.node(
+            id,
+            "select_statement",
+            "SELECT".to_string(),
+            tokens,
+            children,
+        )
+    }
+
+    /// The parts of a statement or of a definition's header, one leaf each.
+    fn parts(&self, id: &str, tokens: &[Token]) -> Vec<SemanticNode> {
+        let declares = tokens[0].is_word("DECLARE")
+            || is_batch_scoped_definition(tokens, 0)
+            || (matches!(tokens[0].word.as_str(), "CREATE" | "ALTER")
+                && next_is(tokens, 0, &["TABLE", "TYPE"]));
+        split_parts(tokens)
+            .into_iter()
+            .enumerate()
+            .map(|(n, part)| {
+                let label = canonical_text(self.code, part, declares);
+                self.node(
+                    &format!("{}.{}", id, n),
+                    "statement_line",
+                    label,
+                    part,
+                    Vec::new(),
+                )
+            })
+            .collect()
+    }
+
+    /// CREATE or ALTER of a procedure, function, trigger or view: the parts of its header, then
+    /// the statements of its body.
+    fn definition(&self, id: &str, tokens: &[Token], depth: usize) -> SemanticNode {
+        let body = definition_body(tokens);
+        let mut children = self.parts(id, &tokens[..body]);
+        let header = children[0].label.clone();
+        // `AS`, which every definition has, is not a part.
+        if let Some(body) = tokens.get(body + 1..) {
+            let nested = self.statements(id, body, children.len(), depth + 1);
+            children.extend(nested);
+        }
+        let (node_type, label) = match definition_object(tokens, 0) {
+            keyword @ ("PROC" | "PROCEDURE") => (
+                "create_or_alter_procedure_statement",
+                object_name(&header, keyword),
+            ),
+            "FUNCTION" => (
+                "create_or_alter_function_statement",
+                object_name(&header, "FUNCTION"),
+            ),
+            _ => {
+                children.remove(0);
+                ("statement", header)
+            }
+        };
+        self.node(id, node_type, label, tokens, children)
+    }
+
+    /// IF, WHILE and BEGIN ... END: the conditions, the words BEGIN, END and ELSE, and between
+    /// them the statements they hold.
+    fn compound(&self, id: &str, tokens: &[Token], depth: usize) -> Option<SemanticNode> {
+        let mut children: Vec<SemanticNode> = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let start = i;
+            let word = tokens[i].word.as_str();
+            let mut nested = None;
+            if tokens[i].is_punct(';') {
+                i += 1;
+                continue;
+            } else if is_block_begin(tokens, i) {
+                let end = block_end(tokens, i);
+                i += 1 + usize::from(next_is(tokens, i, &["TRY", "CATCH"]));
+                nested = Some(i.min(end)..end);
+            } else if word == "END" {
+                i += 1 + usize::from(next_is(tokens, i, &["TRY", "CATCH"]));
+            } else if word == "ELSE" {
+                i += 1;
+            } else if word == "IF" || word == "WHILE" {
+                i = condition_end(tokens, i);
+            } else {
+                // One statement: the body of an IF, WHILE or ELSE.
+                i = next_else(tokens, i);
+                let id = format!("{}.{}", id, children.len());
+                let body = without_terminator(&tokens[start..i]);
+                children.extend(self.statement(&id, body, depth + 1));
+                continue;
+            }
+            let label = canonical_text(self.code, &tokens[start..i], false);
+            let leaf_id = format!("{}.{}", id, children.len());
+            children.push(self.node(
+                &leaf_id,
+                "statement_line",
+                label,
+                &tokens[start..i],
+                Vec::new(),
+            ));
+            if let Some(range) = nested {
+                i = range.end;
+                let statements = self.statements(id, &tokens[range], children.len(), depth + 1);
+                children.extend(statements);
+            }
+        }
+        let label = children.first()?.label.clone();
+        children.remove(0);
+        Some(self.node(id, "statement", label, tokens, children))
+    }
 }
 
-/// Model one statement: SELECT and procedure/function definitions get their
-/// structured nodes, everything else the conservative generic form.
-fn parse_statement(id: &str, source_lines: &[SourceLine]) -> Option<SemanticNode> {
-    let first = source_lines
+/// `tokens` without the `;` at the end.
+fn without_terminator(tokens: &[Token]) -> &[Token] {
+    let len = tokens
         .iter()
-        .find(|line| !line.is_blank())
-        .map(|line| line.trimmed.as_str())?;
-    let starts = |words: &[&str]| keyword_prefix(first, words).is_some();
+        .rposition(|t| !t.is_punct(';'))
+        .map_or(0, |last| last + 1);
+    &tokens[..len]
+}
 
-    if starts(&["CREATE", "OR", "ALTER", "PROCEDURE"])
-        || starts(&["CREATE", "OR", "ALTER", "PROC"])
-        || starts(&["CREATE", "PROCEDURE"])
-        || starts(&["CREATE", "PROC"])
-        || starts(&["ALTER", "PROCEDURE"])
-        || starts(&["ALTER", "PROC"])
-    {
-        let keyword = if first.to_ascii_uppercase().contains("PROCEDURE") {
-            "PROCEDURE"
-        } else {
-            "PROC"
+/// `tokens` without the comma at the end.
+fn without_comma(tokens: &[Token]) -> &[Token] {
+    match tokens.split_last() {
+        Some((last, rest)) if last.is_punct(',') => rest,
+        _ => tokens,
+    }
+}
+
+/// A FROM or JOIN clause without the optional `AS` before a table's alias.
+fn without_alias_word(tokens: &[Token]) -> Vec<Token> {
+    let is_name = |i: usize| {
+        tokens.get(i).is_some_and(|t| match t.kind {
+            TokenKind::Quoted => true,
+            TokenKind::Word => !KEYWORDS.contains(&t.word.as_str()),
+            TokenKind::Punct(_) => false,
+        })
+    };
+    let mut depth = 0usize;
+    let mut kept = Vec::with_capacity(tokens.len());
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Punct('(') => depth += 1,
+            TokenKind::Punct(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let follows_table = i > 0 && (is_name(i - 1) || tokens[i - 1].is_punct(')'));
+        if !(depth == 0 && token.is_word("AS") && follows_table && is_name(i + 1)) {
+            kept.push(token.clone());
+        }
+    }
+    kept
+}
+
+/// The node type of the SELECT clause that starts at `i`, and how many keywords it starts with.
+fn clause_kind(tokens: &[Token], i: usize) -> Option<(&'static str, usize)> {
+    let follows = |words: &[&str]| i > 0 && words.contains(&tokens[i - 1].word.as_str());
+    let starts_nothing = match tokens[i].word.as_str() {
+        // `a IS DISTINCT FROM b` has no FROM clause.
+        "FROM" => follows(&["DISTINCT"]),
+        // The later words of `LEFT OUTER JOIN`.
+        "JOIN" => follows(&[
+            "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "LOOP", "HASH", "MERGE", "REMOTE",
+        ]),
+        "OUTER" => follows(&["LEFT", "RIGHT", "FULL"]),
+        _ => false,
+    };
+    // `t.from` is a column.
+    if starts_nothing || (i > 0 && tokens[i - 1].is_punct('.')) {
+        return None;
+    }
+    let join = JOIN_FORMS.iter().find(|form| has_words(tokens, i, form));
+    join.map(|form| ("join_clause", form.len())).or_else(|| {
+        CLAUSES
+            .iter()
+            .find(|(_, words)| has_words(tokens, i, words))
+            .map(|(kind, words)| (*kind, words.len()))
+    })
+}
+
+fn has_words(tokens: &[Token], i: usize, words: &[&str]) -> bool {
+    words
+        .iter()
+        .enumerate()
+        .all(|(k, word)| tokens.get(i + k).is_some_and(|t| t.is_word(word)))
+}
+
+/// The index of the END that closes the block opened at `begin`, or the number of tokens.
+fn block_end(tokens: &[Token], begin: usize) -> usize {
+    let mut open = 0usize;
+    for i in begin..tokens.len() {
+        if is_block_begin(tokens, i) || tokens[i].is_word("CASE") {
+            open += 1;
+        } else if tokens[i].is_word("END") && !next_is(tokens, i, &["CONVERSATION"]) {
+            open -= 1;
+            if open == 0 {
+                return i;
+            }
+        }
+    }
+    tokens.len()
+}
+
+/// The first index after `from` outside parentheses and CASE for which `found` holds.
+fn find_outside(tokens: &[Token], from: usize, found: impl Fn(usize) -> bool) -> Option<usize> {
+    let (mut paren, mut case) = (0usize, 0usize);
+    for (i, token) in tokens.iter().enumerate().skip(from) {
+        if i > from && paren == 0 && case == 0 && found(i) {
+            return Some(i);
+        }
+        match token.kind {
+            TokenKind::Punct('(') => paren += 1,
+            TokenKind::Punct(')') => paren = paren.saturating_sub(1),
+            _ if token.is_word("CASE") => case += 1,
+            _ if token.is_word("END") => case = case.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the condition of the IF or WHILE at `start` ends and its body begins.
+fn condition_end(tokens: &[Token], start: usize) -> usize {
+    find_outside(tokens, start, |i| {
+        is_statement_keyword(tokens, i) || is_block_begin(tokens, i)
+    })
+    .unwrap_or(tokens.len())
+}
+
+/// The ELSE that ends the statement at `start`, or the number of tokens.
+fn next_else(tokens: &[Token], start: usize) -> usize {
+    find_outside(tokens, start, |i| tokens[i].is_word("ELSE")).unwrap_or(tokens.len())
+}
+
+/// The index of the `AS` before a definition's body, or the number of tokens. The `AS` of
+/// `EXECUTE AS OWNER` and of `@id AS INT` belong to the header.
+fn definition_body(tokens: &[Token]) -> usize {
+    find_outside(tokens, 0, |i| {
+        tokens[i].is_word("AS")
+            && !matches!(tokens[i - 1].word.as_str(), "EXECUTE" | "EXEC")
+            && !tokens[i - 1].word.starts_with('@')
+    })
+    .unwrap_or(tokens.len())
+}
+
+/// Splits a statement into parts at its clauses and list items, wherever its lines break. What
+/// is in parentheses belongs to the text around it, except the columns of a table, the
+/// parameters of a routine and a query of its own (`WITH a AS (SELECT ...)`).
+fn split_parts(tokens: &[Token]) -> Vec<&[Token]> {
+    let object = definition_object(tokens, 0);
+    let is_routine = matches!(object, "PROC" | "PROCEDURE" | "FUNCTION");
+    let has_columns = tokens[0].is_word("CREATE") && matches!(object, "TABLE" | "TYPE");
+    // Whether each open parenthesis is one whose content is split.
+    let mut parens: Vec<bool> = Vec::new();
+    let (mut seen_paren, mut seen_variable) = (false, false);
+    let mut case = 0usize;
+    let mut cuts = vec![0];
+    for (i, token) in tokens.iter().enumerate() {
+        let previous = i.checked_sub(1).map(|p| &tokens[p]);
+        let splits = case == 0 && parens.iter().all(|split| *split);
+        match token.kind {
+            TokenKind::Punct('(') => {
+                let split = splits
+                    && previous.is_some_and(|p| {
+                        p.is_word("TABLE")
+                            || (!seen_paren && !seen_variable && (is_routine || has_columns))
+                            || ((p.is_word("AS") || p.is_word("RETURN"))
+                                && next_is(tokens, i, &["SELECT", "WITH"]))
+                    });
+                seen_paren = true;
+                parens.push(split);
+                if split {
+                    cuts.push(i + 1);
+                }
+            }
+            TokenKind::Punct(')') => {
+                if parens.pop() == Some(true) && case == 0 {
+                    cuts.push(i);
+                }
+            }
+            TokenKind::Punct(',') if splits => cuts.push(i + 1),
+            TokenKind::Word => {
+                let word = token.word.as_str();
+                let is_first_parameter = word.starts_with('@') && !seen_variable && is_routine;
+                if splits
+                    && (starts_part(tokens, i)
+                        || (is_first_parameter && object != "FUNCTION" && !seen_paren))
+                {
+                    cuts.push(i);
+                }
+                seen_variable |= word.starts_with('@');
+                match word {
+                    "CASE" => case += 1,
+                    "END" => case = case.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    cuts.push(tokens.len());
+    cuts.windows(2)
+        .map(|pair| {
+            // The comma between two items belongs to neither.
+            without_comma(&tokens[pair[0]..pair[1]])
+        })
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Whether the word at `i` starts a clause.
+fn starts_part(tokens: &[Token], i: usize) -> bool {
+    let follows = |words: &[&str]| i > 0 && words.contains(&tokens[i - 1].word.as_str());
+    // `t.set` is a column.
+    if i > 0 && tokens[i - 1].is_punct('.') {
+        return false;
+    }
+    match tokens[i].word.as_str() {
+        "FROM" if follows(&["DELETE"]) => false,
+        // `ON DELETE SET NULL`, and the action of a MERGE.
+        "SET" => !follows(&["DELETE", "UPDATE"]),
+        "VALUES" | "USING" | "WHEN" | "RETURNS" | "UNION" | "EXCEPT" | "INTERSECT" => true,
+        // Not the OUTPUT of a parameter.
+        "OUTPUT" => ["INSERT", "UPDATE", "DELETE", "MERGE", "WITH"]
+            .iter()
+            .any(|verb| tokens[0].is_word(verb)),
+        "WITH" => is_batch_scoped_definition(tokens, 0),
+        "ADD" | "DROP" | "ALTER" => tokens[0].is_word("ALTER"),
+        _ => clause_kind(tokens, i).is_some(),
+    }
+}
+
+/// `tokens` as text, spelled one way: keywords in upper case, one space where the source has any,
+/// none inside parentheses, one after a comma and around a comparison. Forms that mean the same
+/// are written alike.
+fn canonical_text(code: &[&str], tokens: &[Token], declares: bool) -> String {
+    const COMPARISON: &[char] = &['=', '<', '>'];
+    let operator = |i: usize| match tokens.get(i).map(|t| t.kind) {
+        Some(TokenKind::Punct(c)) if "=<>!+-*/%&|^".contains(c) => Some(c),
+        _ => None,
+    };
+    let touches = |i: usize| i > 0 && tokens[i - 1].end() == tokens[i].start();
+    let mut text = String::new();
+    let mut quote = None;
+    let mut i = 0;
+    // The last token of the comparison operator being written, `>=` in `a >=-1`.
+    let mut operator_end = None;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let mut starts_operator = false;
+        if operator(i).is_some() && !(operator(i.wrapping_sub(1)).is_some() && touches(i)) {
+            let mut last = None;
+            let mut k = i;
+            while let Some(c) = operator(k).filter(|_| k == i || touches(k)) {
+                if COMPARISON.contains(&c) {
+                    last = Some(k);
+                }
+                k += 1;
+            }
+            starts_operator = last.is_some();
+            operator_end = last;
+        }
+        let space = match i.checked_sub(1).map(|p| &tokens[p]) {
+            None => false,
+            Some(previous) => {
+                if previous.is_punct('(') || token.is_punct(')') || token.is_punct(',') {
+                    false
+                } else if previous.is_punct(',') || starts_operator || operator_end == Some(i - 1) {
+                    true
+                } else {
+                    !touches(i)
+                }
+            }
         };
-        Some(parse_routine(
-            id,
-            source_lines,
-            "create_or_alter_procedure_statement",
-            keyword,
-        ))
-    } else if starts(&["CREATE", "OR", "ALTER", "FUNCTION"])
-        || starts(&["CREATE", "FUNCTION"])
-        || starts(&["ALTER", "FUNCTION"])
-    {
-        Some(parse_routine(
-            id,
-            source_lines,
-            "create_or_alter_function_statement",
-            "FUNCTION",
-        ))
-    } else if starts(&["SELECT"]) {
-        Some(parse_select_statement(id, source_lines))
-    } else {
-        parse_generic_statement(id, source_lines)
+        if space && !text.is_empty() {
+            text.push(' ');
+        }
+        // `MERGE INTO t` is `MERGE t`, `SOME` is `ANY`, and `IS DISTINCT FROM NULL` is
+        // `IS NOT NULL`.
+        if has_words(tokens, i, &["MERGE", "INTO"]) {
+            text.push_str("MERGE");
+            i += 2;
+        } else if token.is_word("SOME") && tokens.get(i + 1).is_some_and(|t| t.is_punct('(')) {
+            text.push_str("ANY");
+            i += 1;
+        } else if has_words(tokens, i, &["IS", "DISTINCT", "FROM", "NULL"]) {
+            text.push_str("IS NOT NULL");
+            i += 4;
+        } else if has_words(tokens, i, &["IS", "NOT", "DISTINCT", "FROM", "NULL"]) {
+            text.push_str("IS NULL");
+            i += 5;
+        } else {
+            push_source(&mut text, code, token);
+            i += 1;
+        }
+    }
+    normalize_line(&text, &mut quote, declares)
+}
+
+/// Append the source text of `token`. A literal can span lines.
+fn push_source(text: &mut String, code: &[&str], token: &Token) {
+    let lines = code.iter().enumerate().take(token.end_line + 1);
+    for (n, line) in lines.skip(token.line) {
+        let from = if n == token.line { token.col } else { 0 };
+        let to = if n == token.end_line {
+            token.end_col
+        } else {
+            line.len()
+        };
+        if n > token.line {
+            text.push('\n');
+        }
+        text.push_str(&line[from..to]);
     }
 }
 
@@ -794,9 +970,18 @@ struct Token {
     line: usize,
     col: usize,
     end_line: usize,
+    end_col: usize,
 }
 
 impl Token {
+    fn start(&self) -> (usize, usize) {
+        (self.line, self.col)
+    }
+
+    fn end(&self) -> (usize, usize) {
+        (self.end_line, self.end_col)
+    }
+
     fn is_word(&self, word: &str) -> bool {
         self.kind == TokenKind::Word && self.word == word
     }
@@ -830,6 +1015,7 @@ fn tokenize(code_lines: &[&str]) -> Vec<Token> {
                             line: start_line,
                             col: start_col,
                             end_line: line_no,
+                            end_col: col + c.len_utf8(),
                         });
                         open = None;
                     }
@@ -858,6 +1044,7 @@ fn tokenize(code_lines: &[&str]) -> Vec<Token> {
                     line: line_no,
                     col,
                     end_line: line_no,
+                    end_col: end,
                 });
                 continue;
             }
@@ -867,6 +1054,7 @@ fn tokenize(code_lines: &[&str]) -> Vec<Token> {
                 line: line_no,
                 col,
                 end_line: line_no,
+                end_col: col + c.len_utf8(),
             });
         }
     }
@@ -878,6 +1066,7 @@ fn tokenize(code_lines: &[&str]) -> Vec<Token> {
             line: start_line,
             col: start_col,
             end_line: code_lines.len().saturating_sub(1),
+            end_col: code_lines.last().map_or(0, |line| line.len()),
         });
     }
     tokens
@@ -1014,16 +1203,20 @@ fn is_block_begin(tokens: &[Token], i: usize) -> bool {
         })
 }
 
+/// What a CREATE or ALTER statement at `i` defines, such as `TABLE`.
+fn definition_object(tokens: &[Token], i: usize) -> &str {
+    let word = |k: usize| tokens.get(i + k).map_or("", |t| t.word.as_str());
+    match (word(0), word(1), word(2)) {
+        ("CREATE", "OR", "ALTER") => word(3),
+        ("CREATE" | "ALTER", object, _) => object,
+        _ => "",
+    }
+}
+
 /// Definitions that by T-SQL rule run to the end of their batch.
 fn is_batch_scoped_definition(tokens: &[Token], i: usize) -> bool {
-    let word = |k: usize| tokens.get(i + k).map_or("", |t| t.word.as_str());
-    let object = match (word(0), word(1), word(2)) {
-        ("CREATE", "OR", "ALTER") => word(3),
-        ("CREATE", object, _) | ("ALTER", object, _) => object,
-        _ => return false,
-    };
     matches!(
-        object,
+        definition_object(tokens, i),
         "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "VIEW"
     )
 }
@@ -1192,154 +1385,6 @@ fn statement_starts(tokens: &[Token]) -> Vec<usize> {
     starts
 }
 
-/// The part of the source from `start` up to (not including) `end`, both
-/// (line, byte col), as statement-local `SourceLine`s. Normalisation restarts
-/// at the statement start, which is always outside any literal.
-fn slice_lines(
-    src_lines: &[&str],
-    code_lines: &[&str],
-    start: (usize, usize),
-    end: (usize, usize),
-) -> Vec<SourceLine> {
-    let mut quote = None;
-    let mut out = Vec::new();
-    let statement = &code_lines[start.0][start.1..];
-    let declares = [&["CREATE", "TABLE"][..], &["ALTER", "TABLE"], &["DECLARE"]]
-        .iter()
-        .any(|words| keyword_prefix(statement, words).is_some());
-    let mut splitter = ClauseSplitter::new(statement);
-    for line_no in start.0..=end.0.min(src_lines.len().saturating_sub(1)) {
-        let text = src_lines[line_no];
-        if line_no == end.0 && end.1 == 0 && line_no > start.0 {
-            // The next statement starts this line.
-            break;
-        }
-        let lo = if line_no == start.0 { start.1 } else { 0 };
-        let mut hi = if line_no == end.0 { end.1 } else { text.len() };
-        if hi < text.len() {
-            // Cut before the next statement on the same line: the gap is layout.
-            hi = lo + text[lo..hi].trim_end().len();
-        }
-        let code = &code_lines[line_no][lo..hi];
-        let mut cuts = splitter.cuts(code);
-        cuts.push(code.len());
-        let mut from = 0;
-        for cut in cuts {
-            let starts_in_quote = quote.is_some();
-            let trimmed = normalize_line(&code[from..cut], &mut quote, declares);
-            let piece = &text[lo + from..lo + cut];
-            // The space before the next clause is layout; the rest of the line is kept as it is.
-            let piece = if cut < code.len() {
-                piece.trim_end()
-            } else {
-                piece
-            };
-            out.push(SourceLine {
-                number: line_no as u32,
-                col: (lo + from) as u32,
-                text: piece.to_string(),
-                trimmed,
-                starts_in_quote,
-                ends_in_quote: quote.is_some(),
-            });
-            from = cut;
-        }
-    }
-    out
-}
-
-/// Finds where a clause starts in the middle of a line, so that `SELECT a FROM t` on one line and
-/// on two give the same nodes. Clauses inside parentheses belong to the text around them.
-struct ClauseSplitter {
-    /// Routine bodies keep one node per source line.
-    enabled: bool,
-    quote: Option<char>,
-    depth: usize,
-    /// The word before the current position, upper-cased.
-    previous: String,
-}
-
-/// Clauses that start a node of their own in INSERT, UPDATE and DELETE statements.
-const DML_CLAUSES: &[&[&str]] = &[&["SET"], &["VALUES"]];
-
-impl ClauseSplitter {
-    fn new(statement: &str) -> Self {
-        let verbs = [&["SELECT"], &["INSERT"], &["UPDATE"], &["DELETE"]];
-        Self {
-            enabled: verbs
-                .iter()
-                .any(|verb| keyword_prefix(statement, *verb).is_some()),
-            quote: None,
-            depth: 0,
-            previous: String::new(),
-        }
-    }
-
-    /// Byte length of the clause keywords `text` starts with, if it starts a clause here.
-    fn clause_at(&self, text: &str) -> Option<usize> {
-        // `DELETE FROM t` and `a IS DISTINCT FROM b` are not FROM clauses.
-        if matches!(self.previous.as_str(), "DELETE" | "DISTINCT")
-            && keyword_prefix(text, &["FROM"]).is_some()
-        {
-            return None;
-        }
-        join_prefix(text).map(|(len, _)| len).or_else(|| {
-            CLAUSES
-                .iter()
-                .map(|(_, words)| *words)
-                .chain(DML_CLAUSES.iter().copied())
-                .find_map(|words| keyword_prefix(text, words))
-        })
-    }
-
-    /// Offsets in `code`, the next line of the statement, where a clause starts after other code.
-    fn cuts(&mut self, code: &str) -> Vec<usize> {
-        let mut cuts = Vec::new();
-        if !self.enabled {
-            return cuts;
-        }
-        let mut i = 0;
-        while let Some(c) = code[i..].chars().next() {
-            if let Some(close) = self.quote {
-                i += c.len_utf8();
-                if c == close {
-                    // A doubled delimiter is a literal one.
-                    if code[i..].starts_with(close) {
-                        i += close.len_utf8();
-                    } else {
-                        self.quote = None;
-                    }
-                }
-            } else if is_word_char(c) {
-                let rest = &code[i..];
-                let mut len = rest.find(|c| !is_word_char(c)).unwrap_or(rest.len());
-                let word = rest[..len].to_uppercase();
-                if self.depth == 0 && !code[..i].ends_with('.') {
-                    if let Some(keywords) = self.clause_at(rest) {
-                        if !code[..i].trim().is_empty() {
-                            cuts.push(i);
-                        }
-                        len = keywords;
-                    }
-                }
-                self.previous = word;
-                i += len;
-            } else {
-                match c {
-                    '(' => self.depth += 1,
-                    ')' => self.depth = self.depth.saturating_sub(1),
-                    _ => self.quote = quote_close(c),
-                }
-                if !c.is_whitespace() {
-                    self.previous.clear();
-                }
-                i += c.len_utf8();
-            }
-        }
-        cuts
-    }
-}
-
 /// Exact end of the source: the row is the number of LFs and the column the
 /// UTF-8 byte length after the last LF, so the endpoint always exists in the
 /// LF-split source (empty source ends at (0, 0)).
@@ -1362,37 +1407,18 @@ fn source_end(source: &str) -> (u32, u32) {
 /// in the batch label. A statement never crosses a batch boundary.
 fn parse_source(source: &str) -> SemanticNode {
     let whole_lines = lines(source);
-    let src_lines: Vec<&str> = source.lines().collect();
     let code = strip_comments(source);
     let code_lines: Vec<&str> = code.lines().collect();
     let tokens = tokenize(&code_lines);
+    let script = Script { code: &code_lines };
 
     let mut batches: Vec<SemanticNode> = Vec::new();
     // `separator`: the terminating `GO` line and its repeat count, if any.
     let mut emit_batch = |batch: &[Token], separator: Option<(&SourceLine, String)>| {
-        let Some(last) = batch.last() else {
-            // A batch without statements is not a node.
-            return;
-        };
-        let end_line = last.end_line;
         let batch_id = format!("0.{}", batches.len());
-        let starts = statement_starts(batch);
-        let mut statements = Vec::new();
-        for (n, &start) in starts.iter().enumerate() {
-            let begin = (batch[start].line, batch[start].col);
-            let end = match starts.get(n + 1) {
-                Some(&next) => (batch[next].line, batch[next].col),
-                // The last statement keeps its whole last line (trailing comments).
-                None => (end_line, src_lines.get(end_line).map_or(0, |l| l.len())),
-            };
-            let id = format!("{}.{}", batch_id, statements.len());
-            if let Some(node) =
-                parse_statement(&id, &slice_lines(&src_lines, &code_lines, begin, end))
-            {
-                statements.push(node);
-            }
-        }
+        let statements = script.statements(&batch_id, batch, 0, 0);
         let (Some(first), Some(last)) = (statements.first(), statements.last()) else {
+            // A batch without statements is not a node.
             return;
         };
         let start = (first.position.start_line, first.position.start_col);
@@ -2369,7 +2395,7 @@ mod tests {
             ),
             (
                 "IF @x = 1 SELECT 1; ELSE SELECT 2;\nSELECT 3;\n",
-                vec!["statement|IF @x = 1 SELECT 1; ELSE SELECT 2", "select_statement|SELECT"],
+                vec!["statement|IF @x = 1", "select_statement|SELECT"],
             ),
             (
                 "BEGIN TRY\n    SELECT 1/0;\nEND TRY\nBEGIN CATCH\n    SELECT ERROR_MESSAGE();\nEND CATCH;\nBEGIN TRAN;\nCOMMIT;\n",
@@ -2473,6 +2499,181 @@ mod tests {
         }
     }
 
+    const SCRIPTS: &[&str] = &[
+        "CREATE PROCEDURE dbo.p @a INT = 1, @b DECIMAL(10, 2) OUTPUT WITH EXECUTE AS OWNER AS BEGIN \
+         SET NOCOUNT ON; SELECT a, b FROM t WHERE a = @a AND b IN (SELECT b FROM u) ORDER BY b; \
+         IF @a > 1 BEGIN UPDATE t SET a = 1, b = 2 WHERE c = 'x'; RETURN; END ELSE PRINT 'no'; \
+         BEGIN TRY DELETE FROM t WHERE a = -1; END TRY BEGIN CATCH THROW; END CATCH; END",
+        "CREATE FUNCTION f (@a INT, @b AS INT) RETURNS TABLE AS RETURN (SELECT a, COUNT(*) AS n FROM t GROUP BY a)",
+        "ALTER VIEW v AS SELECT a, b FROM t LEFT JOIN u ON t.a = u.a WHERE t.b <> 2",
+        "CREATE TRIGGER tr ON t AFTER INSERT, UPDATE AS IF UPDATE(a) EXEC p @x = 1, @y = 'z'",
+        "WITH a AS (SELECT x, y FROM t), b (z) AS (SELECT 1) INSERT INTO u (x, z) SELECT a.x, b.z FROM a CROSS JOIN b",
+        "MERGE t AS d USING (SELECT * FROM s) AS s ON (d.id = s.id) WHEN MATCHED AND d.v <> s.v \
+         THEN UPDATE SET d.v = s.v, d.w = 1 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+        "CREATE TABLE t (id INT NOT NULL, n VARCHAR(9) DEFAULT (1), CONSTRAINT fk FOREIGN KEY (id) REFERENCES u (id) ON DELETE SET NULL)",
+        "DECLARE @a INT = 1, @t TABLE (a INT, b INT)",
+        "ALTER TABLE t ADD a INT, b DECIMAL(9, 2)",
+        "UPDATE t SET a = CASE WHEN b = 1 THEN 2 ELSE 3 END, c = 4 FROM t WHERE d = 1",
+        "INSERT INTO t (a, b) VALUES (1, 'a, (b)'), (2, [c ) d])",
+    ];
+
+    /// The tokens of a one-line script, each with whether a space comes before it.
+    fn words(source: &str) -> Vec<(String, bool)> {
+        tokenize(&[source])
+            .iter()
+            .map(|t| {
+                let spaced = t.col > 0 && source.as_bytes()[t.col - 1] == b' ';
+                (source[t.col..t.end_col].to_string(), spaced)
+            })
+            .collect()
+    }
+
+    /// tsql-parser#8: formatting a script is not a change, whatever its statements are.
+    #[test]
+    fn line_breaks_do_not_change_the_tree() {
+        for script in SCRIPTS {
+            let expected = outline(script);
+            assert!(!expected.is_empty());
+            let words = words(script);
+            // Break the line before each token in turn, and then before all of them. A break before
+            // a statement's first word can start a statement, which is not formatting.
+            let breaks = |at: &dyn Fn(usize) -> bool| -> String {
+                let mut text = String::new();
+                for (i, (word, spaced)) in words.iter().enumerate() {
+                    let starts_statement =
+                        STATEMENT_KEYWORDS.contains(&word.to_ascii_uppercase().as_str());
+                    if *spaced && at(i) && !starts_statement {
+                        text.push_str("\n   ");
+                    } else if *spaced {
+                        text.push(' ');
+                    }
+                    text.push_str(word);
+                }
+                text
+            };
+            for at in 0..words.len() {
+                let broken = breaks(&|i| i == at);
+                assert_eq!(outline(&broken), expected, "{broken}");
+            }
+            let broken = breaks(&|_| true);
+            assert_eq!(outline(&broken), expected, "{broken}");
+            let commented = broken.replace("\n   ", " -- note, (x\n");
+            assert_eq!(outline(&commented), expected, "{commented}");
+        }
+    }
+
+    #[test]
+    fn removing_or_replacing_any_word_changes_the_tree() {
+        for script in SCRIPTS {
+            let expected = outline(script);
+            let words = words(script);
+            for at in 0..words.len() {
+                for replacement in ["", "zz"] {
+                    let text: String = words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (word, spaced))| {
+                            let word = if i == at { replacement } else { word };
+                            format!("{}{}", if *spaced { " " } else { "" }, word)
+                        })
+                        .collect();
+                    // A `;` between statements, and the comma or the word between two parts.
+                    if matches!(words[at].0.as_str(), ";" | ",") && replacement.is_empty() {
+                        continue;
+                    }
+                    assert_ne!(outline(&text), expected, "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_routine_holds_its_statements() {
+        let source = "CREATE PROC dbo.p\n  @a INT\nAS\nBEGIN\n  IF @a = 1\n  BEGIN\n    SELECT 1;\n    EXEC q;\n  END\nEND\n";
+        assert_eq!(
+            projection(source)[2..],
+            [
+                "    create_or_alter_procedure_statement|dbo.p",
+                "      statement_line|CREATE PROC dbo.p",
+                "      statement_line|@a INT",
+                "      statement|BEGIN",
+                "        statement|IF @a = 1",
+                "          statement_line|BEGIN",
+                "          select_statement|SELECT",
+                "            select_clause|1",
+                "              select_item|1",
+                "          statement|EXEC q",
+                "          statement_line|END",
+                "        statement_line|END",
+            ]
+        );
+    }
+
+    #[test]
+    fn spellings_with_one_meaning_are_the_same() {
+        for (old, new) in [
+            (
+                "MERGE a USING b ON a.i=b.i WHEN MATCHED THEN DELETE;",
+                "MERGE INTO a\nUSING b\nON a.i = b.i WHEN MATCHED THEN DELETE;",
+            ),
+            (
+                "SELECT a FROM t WHERE a IS NOT DISTINCT FROM NULL",
+                "SELECT a FROM t WHERE a IS NULL",
+            ),
+            (
+                "SELECT a FROM t WHERE a IS DISTINCT FROM NULL",
+                "SELECT a FROM t WHERE a IS NOT NULL",
+            ),
+            (
+                "SELECT a FROM t WHERE a = SOME (SELECT b FROM u)",
+                "SELECT a FROM t WHERE a = ANY (SELECT b\n FROM u)",
+            ),
+            (
+                "SELECT a FROM t x JOIN (SELECT b FROM u) [y] ON 1 = 1",
+                "SELECT a FROM t AS x JOIN (SELECT b FROM u) AS [y] ON 1 = 1",
+            ),
+            (
+                "SELECT f( a,b ) FROM t WHERE a>=-1",
+                "SELECT f(a, b) FROM t WHERE a >= -1",
+            ),
+        ] {
+            assert_eq!(outline(old), outline(new), "{old}\n{new}");
+        }
+        for (old, new) in [
+            ("SELECT 'a,b' FROM t", "SELECT 'a, b' FROM t"),
+            ("SELECT '( a' FROM t", "SELECT '(a' FROM t"),
+            ("SELECT [a=b] FROM t", "SELECT [a = b] FROM t"),
+            (
+                "SELECT a FROM t WHERE a IS NOT DISTINCT FROM 1",
+                "SELECT a FROM t WHERE a IS DISTINCT FROM 1",
+            ),
+            (
+                "SELECT a FROM t WHERE a = -1",
+                "SELECT a FROM t WHERE a = 1",
+            ),
+        ] {
+            assert_ne!(outline(old), outline(new), "{old}\n{new}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_bounded() {
+        for unit in [
+            "BEGIN ",
+            "IF 1 = 1 BEGIN ",
+            "IF 1 = 1 ",
+            "CREATE PROC p AS ",
+            "ELSE ",
+        ] {
+            let source = unit.repeat(3000);
+            let out = process_impl(&source);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "{unit}"
+            );
+        }
+    }
+
     #[test]
     fn names_strings_and_nested_clauses_stay_as_written() {
         for (old, new) in [
@@ -2533,6 +2734,6 @@ mod tests {
             .iter()
             .map(|c| &source[c.position.start_col as usize..c.position.end_col as usize])
             .collect();
-        assert_eq!(text, ["SELECT a", "FROM t", "WHERE b = 'é'", "ORDER BY a;"]);
+        assert_eq!(text, ["SELECT a", "FROM t", "WHERE b = 'é'", "ORDER BY a"]);
     }
 }
