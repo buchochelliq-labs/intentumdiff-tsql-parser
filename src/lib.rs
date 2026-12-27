@@ -39,33 +39,6 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 
 struct TsqlParser;
 
-#[derive(Debug, Clone)]
-struct SourceLine {
-    number: u32,
-    /// Byte column where `text` starts: 0 for a whole line, the statement
-    /// start when several statements share a line.
-    col: u32,
-    text: String,
-    /// Normalised code: comments removed, layout whitespace outside string
-    /// literals and quoted identifiers collapsed, trailing `;` dropped.
-    trimmed: String,
-    /// The line begins inside a literal/quoted identifier opened on an
-    /// earlier line, so even an empty `trimmed` is literal content.
-    starts_in_quote: bool,
-}
-
-impl SourceLine {
-    /// True for a `GO` batch separator line (not a `GO` inside a literal).
-    fn is_batch_separator(&self) -> bool {
-        !self.starts_in_quote && batch_separator_count(&self.trimmed).is_some()
-    }
-
-    /// Byte column just past `text`.
-    fn end_col(&self) -> u32 {
-        self.col + self.text.len() as u32
-    }
-}
-
 /// The repeat count of a `GO` / `GO <count>` separator line (sqlcmd runs the
 /// preceding batch `count` times), as a decimal string without leading zeros;
 /// `None` when the line is not a separator.
@@ -272,9 +245,9 @@ fn fold_word(out: &mut String, word_start: &mut Option<usize>, next: Option<char
     let word = upper.as_str();
     let before = &out[..start];
     if !before.ends_with('.')
-        && (KEYWORDS.contains(&word)
-            || (declares && TYPES.contains(&word) && is_type_position(before))
-            || (next == Some('(') && FUNCTIONS.contains(&word) && !names_a_table(before)))
+        && (is_in(KEYWORDS, word)
+            || (declares && is_in(TYPES, word) && is_type_position(before))
+            || (next == Some('(') && is_in(FUNCTIONS, word) && !names_a_table(before)))
     {
         out.replace_range(start.., &upper);
     }
@@ -291,7 +264,7 @@ fn is_type_position(before: &str) -> bool {
     if word.is_empty() {
         before.trim_end().ends_with([']', '"'])
     } else {
-        !KEYWORDS.contains(&word)
+        !is_in(KEYWORDS, word)
     }
 }
 
@@ -300,7 +273,12 @@ fn names_a_table(before: &str) -> bool {
     ["INTO", "TABLE", "REFERENCES", "WITH", "ON", "FROM", "JOIN"].contains(&last_word(before))
 }
 
-/// Reserved words, which no unquoted name can be.
+/// Whether `word` is in `list`, which is sorted.
+fn is_in(list: &[&str], word: &str) -> bool {
+    list.binary_search(&word).is_ok()
+}
+
+/// Reserved words, which no unquoted name can be. Sorted, as the lists below are.
 #[rustfmt::skip]
 const KEYWORDS: &[&str] = &[
     "ADD", "ALL", "ALTER", "AND", "ANY", "APPLY", "AS", "ASC", "AUTHORIZATION", "BACKUP", "BEGIN",
@@ -312,7 +290,7 @@ const KEYWORDS: &[&str] = &[
     "DROP", "DUMP", "ELSE", "END", "ERRLVL", "ESCAPE", "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "EXIT",
     "EXTERNAL", "FETCH", "FILE", "FILLFACTOR", "FOR", "FOREIGN", "FREETEXT", "FREETEXTTABLE", "FROM",
     "FULL", "FUNCTION", "GOTO", "GRANT", "GROUP", "HAVING", "HOLDLOCK", "IDENTITY",
-    "IDENTITY_INSERT", "IDENTITYCOL", "IF", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO",
+    "IDENTITYCOL", "IDENTITY_INSERT", "IF", "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTO",
     "IS", "JOIN", "KEY", "KILL", "LEFT", "LIKE", "LINENO", "LOAD", "MERGE", "NATIONAL", "NOCHECK",
     "NONCLUSTERED", "NOT", "NULL", "NULLIF", "OF", "OFF", "OFFSETS", "ON", "OPEN", "OPENDATASOURCE",
     "OPENQUERY", "OPENROWSET", "OPENXML", "OPTION", "OR", "ORDER", "OUTER", "OVER", "PERCENT",
@@ -342,27 +320,6 @@ const FUNCTIONS: &[&str] = &[
     "NEWID", "NTILE", "RANK", "REPLACE", "ROUND", "ROW_NUMBER", "RTRIM", "SCOPE_IDENTITY",
     "STRING_AGG", "STUFF", "SUBSTRING", "SUM", "SYSDATETIME", "TRIM", "TRY_CAST", "UPPER", "YEAR",
 ];
-
-fn lines(source: &str) -> Vec<SourceLine> {
-    let code = strip_comments(source);
-    let mut quote = None;
-    source
-        .lines()
-        .zip(code.lines())
-        .enumerate()
-        .map(|(i, (text, code))| {
-            let starts_in_quote = quote.is_some();
-            let trimmed = normalize_line(code, &mut quote, false);
-            SourceLine {
-                number: i as u32,
-                col: 0,
-                text: text.to_string(),
-                trimmed,
-                starts_in_quote,
-            }
-        })
-        .collect()
-}
 
 /// Join operator forms recognised at the start of a clause line. The flavor is
 /// semantic (LEFT keeps unmatched rows, INNER drops them) so it is retained in
@@ -644,6 +601,13 @@ impl Script<'_> {
     }
 }
 
+/// The tokens on the line of the first one.
+fn line_tokens(tokens: &[Token]) -> &[Token] {
+    let line = tokens[0].line;
+    let len = tokens.iter().take_while(|t| t.line == line).count();
+    &tokens[..len]
+}
+
 /// `tokens` without the `;` at the end.
 fn without_terminator(tokens: &[Token]) -> &[Token] {
     let len = tokens
@@ -666,7 +630,7 @@ fn without_alias_word(tokens: &[Token]) -> Vec<Token> {
     let is_name = |i: usize| {
         tokens.get(i).is_some_and(|t| match t.kind {
             TokenKind::Quoted => true,
-            TokenKind::Word => !KEYWORDS.contains(&t.word.as_str()),
+            TokenKind::Word => !is_in(KEYWORDS, &t.word),
             TokenKind::Punct(_) => false,
         })
     };
@@ -1176,7 +1140,7 @@ const CONTINUATION_WORDS: &[&str] = &[
 /// `GROUP BY ... WITH ROLLUP` or `BEGIN CATCH`, which joins its `BEGIN TRY`).
 fn is_statement_keyword(tokens: &[Token], i: usize) -> bool {
     let token = &tokens[i];
-    if token.kind != TokenKind::Word || !STATEMENT_KEYWORDS.contains(&token.word.as_str()) {
+    if token.kind != TokenKind::Word || !is_in(STATEMENT_KEYWORDS, &token.word) {
         return false;
     }
     let next = tokens.get(i + 1);
@@ -1265,7 +1229,7 @@ impl StatementState {
         }
         let prev = &tokens[i - 1];
         match prev.kind {
-            TokenKind::Word if CONTINUATION_WORDS.contains(&prev.word.as_str()) => return false,
+            TokenKind::Word if is_in(CONTINUATION_WORDS, &prev.word) => return false,
             TokenKind::Punct(c) if "(,=<>+-*/%&|^.".contains(c) => return false,
             _ => {}
         }
@@ -1406,7 +1370,7 @@ fn source_end(source: &str) -> (u32, u32) {
 /// ends without one. The separator itself is not a node; its repeat count is
 /// in the batch label. A statement never crosses a batch boundary.
 fn parse_source(source: &str) -> SemanticNode {
-    let whole_lines = lines(source);
+    let src_lines: Vec<&str> = source.lines().collect();
     let code = strip_comments(source);
     let code_lines: Vec<&str> = code.lines().collect();
     let tokens = tokenize(&code_lines);
@@ -1414,7 +1378,7 @@ fn parse_source(source: &str) -> SemanticNode {
 
     let mut batches: Vec<SemanticNode> = Vec::new();
     // `separator`: the terminating `GO` line and its repeat count, if any.
-    let mut emit_batch = |batch: &[Token], separator: Option<(&SourceLine, String)>| {
+    let mut emit_batch = |batch: &[Token], separator: Option<((u32, u32), String)>| {
         let batch_id = format!("0.{}", batches.len());
         let statements = script.statements(&batch_id, batch, 0, 0);
         let (Some(first), Some(last)) = (statements.first(), statements.last()) else {
@@ -1423,7 +1387,7 @@ fn parse_source(source: &str) -> SemanticNode {
         };
         let start = (first.position.start_line, first.position.start_col);
         let (end, count) = match separator {
-            Some((line, count)) => ((line.number, line.end_col()), count),
+            Some(separator) => separator,
             None => (
                 (last.position.end_line, last.position.end_col),
                 "1".to_string(),
@@ -1446,26 +1410,28 @@ fn parse_source(source: &str) -> SemanticNode {
     };
 
     let mut batch_start = 0;
-    let mut token_index = 0;
-    for line in &whole_lines {
-        if !line.is_batch_separator() {
-            continue;
+    let mut i = 0;
+    while i < tokens.len() {
+        // The tokens that start on this token's line, unless a literal runs into it.
+        let line = tokens[i].line;
+        let starts_line = i == 0 || tokens[i - 1].end_line < line;
+        let count = if starts_line && tokens[i].is_word("GO") {
+            batch_separator_count(&canonical_text(
+                &code_lines,
+                line_tokens(&tokens[i..]),
+                false,
+            ))
+        } else {
+            None
+        };
+        if let Some(count) = count {
+            let end = (line as u32, src_lines[line].len() as u32);
+            emit_batch(&tokens[batch_start..i], Some((end, count)));
+            i += line_tokens(&tokens[i..]).len();
+            batch_start = i;
+        } else {
+            i += 1;
         }
-        let line_no = line.number as usize;
-        let batch_end = token_index
-            + tokens[token_index..]
-                .iter()
-                .take_while(|t| t.line < line_no)
-                .count();
-        let count = batch_separator_count(&line.trimmed).unwrap_or_default();
-        emit_batch(&tokens[batch_start..batch_end], Some((line, count)));
-        // Skip the separator's own tokens (`GO`, the count).
-        token_index = batch_end
-            + tokens[batch_end..]
-                .iter()
-                .take_while(|t| t.line == line_no)
-                .count();
-        batch_start = token_index;
     }
     emit_batch(&tokens[batch_start..], None);
 
@@ -2584,6 +2550,20 @@ mod tests {
                     assert_ne!(outline(&text), expected, "{text}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn word_lists_are_sorted() {
+        for list in [
+            KEYWORDS,
+            TYPES,
+            FUNCTIONS,
+            STATEMENT_KEYWORDS,
+            DROPPABLE_OBJECTS,
+            CONTINUATION_WORDS,
+        ] {
+            assert!(list.is_sorted());
         }
     }
 
