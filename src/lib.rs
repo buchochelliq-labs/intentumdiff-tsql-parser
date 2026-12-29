@@ -40,7 +40,8 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 struct TsqlParser;
 
 /// The code of a script for a look at its dialect: words in upper case and single signs, one list
-/// for each line. Comments and the text of strings say nothing about it and are left out.
+/// for each line. Comments, the text of strings and names in quotes say nothing about it and are
+/// left out, but for the signs around them.
 /// `None` for a sign that the script is for another database: a string in `$$` (PostgreSQL,
 /// Snowflake) or a name in backticks (MySQL, BigQuery).
 fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
@@ -55,8 +56,7 @@ fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
                 let end = after.find('\'').unwrap_or(after.len());
                 (&after[..end], after.get(end + 1..).unwrap_or(""))
             } else {
-                let end = rest.find("*/").unwrap_or(rest.len());
-                (&rest[..end], rest.get(end + 2..).unwrap_or(""))
+                rest.split_at(comment_end(rest))
             };
             if c == '\'' {
                 lines.last_mut()?.push("'".to_string());
@@ -66,6 +66,10 @@ fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
                 lines.push(vec![String::new()]);
             }
             rest = tail;
+        } else if let Some(len) = quoted_name(&content[..content.len() - rest.len()], rest) {
+            let close = if c == '[' { "]" } else { "\"" };
+            lines.last_mut()?.extend([c.to_string(), "a name".to_string(), close.to_string()]);
+            rest = &rest[len..];
         } else if rest.starts_with("$$") || c == '`' {
             return None;
         } else if c == '\n' {
@@ -81,6 +85,47 @@ fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
         }
     }
     Some(lines)
+}
+
+/// The length of the block comment that *text* starts with. One comment can hold another.
+fn comment_end(text: &str) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while let Some(sign) = text[at..].find(['/', '*']).map(|n| at + n) {
+        at = sign + 2;
+        if text[sign..].starts_with("/*") {
+            depth += 1;
+        } else if text[sign..].starts_with("*/") {
+            depth -= 1;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at = sign + 1;
+        }
+    }
+    text.len()
+}
+
+/// The length of the name in quotes that *text* starts with: `"a ""b"" c"` or `[a--b]`, on one line.
+/// A `[` right after a word or another index, and one around a list or a string, is an array.
+fn quoted_name(before: &str, text: &str) -> Option<usize> {
+    let close = match text.chars().next()? {
+        '"' => '"',
+        '[' if !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | ']' | ')')) => ']',
+        _ => return None,
+    };
+    let mut at = 1;
+    loop {
+        at += text[at..].find([close, '\n']).filter(|n| text[at + n..].starts_with(close))? + 1;
+        if !text[at..].starts_with(close) {
+            break;
+        }
+        at += 1;
+    }
+    let name = &text[1..at - 1];
+    let is_array = close == ']' && (name.contains(',') || name.trim_start().starts_with(['\'', '"', '[']));
+    (!name.is_empty() && !is_array).then_some(at)
 }
 
 /// Whether a `.sql` script is for SQL Server. Each of these forms is an error in Oracle,
@@ -1707,6 +1752,29 @@ mod tests {
             "EXEC sp_rename 'a', 'b'",
         ] {
             assert!(detects(content), "{content}");
+        }
+    }
+
+    /// What stands in a name or a comment is no code, and does not hide the code after it.
+    #[test]
+    fn names_in_quotes_and_nested_comments_are_not_code() {
+        for sql in [
+            "SELECT [a--b] FROM t; DECLARE @a int;",
+            "SELECT [don't] FROM t; DECLARE @a int;",
+            "SELECT [a]]--b] FROM t; DECLARE @a int;",
+            "SELECT \"a/*b\" FROM t; DECLARE @a int;",
+            "/* outer /* inner */ don't run this */ DECLARE @a int;",
+            "SELECT * FROM [Order Details];",
+        ] {
+            assert!(detects(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT \"sysname\" FROM t;",
+            "SELECT \"a \"\"sysname\"\" b\" FROM t;",
+            "/* a /* b */ DECLARE @a int; */ SELECT 1;",
+            "SELECT a['it]s'], b[1], ARRAY['x--y'] FROM t;",
+        ] {
+            assert!(!detects(sql), "{sql}");
         }
     }
 
