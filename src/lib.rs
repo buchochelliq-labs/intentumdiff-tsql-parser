@@ -39,6 +39,141 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 
 struct TsqlParser;
 
+/// The code of a script for a look at its dialect: words in upper case and single signs, one list
+/// for each line. Comments, the text of strings and names in quotes say nothing about it and are
+/// left out, but for the signs around them.
+/// `None` for a sign that the script is for another database: a string in `$$` (PostgreSQL,
+/// Snowflake) or a name in backticks (MySQL, BigQuery).
+fn code_lines(content: &str) -> Option<Vec<Vec<String>>> {
+    let mut lines: Vec<Vec<String>> = vec![Vec::new()];
+    let mut rest = content;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if rest.starts_with("--") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if rest.starts_with("/*") || c == '\'' {
+            let (text, tail) = if c == '\'' {
+                let end = after.find('\'').unwrap_or(after.len());
+                (&after[..end], after.get(end + 1..).unwrap_or(""))
+            } else {
+                rest.split_at(comment_end(rest))
+            };
+            if c == '\'' {
+                lines.last_mut()?.push("'".to_string());
+            }
+            // A line that starts inside a comment or a string does not start with code.
+            if text.contains('\n') {
+                lines.push(vec![String::new()]);
+            }
+            rest = tail;
+        } else if let Some(len) = quoted_name(&content[..content.len() - rest.len()], rest) {
+            let close = if c == '[' { "]" } else { "\"" };
+            lines.last_mut()?.extend([c.to_string(), "a name".to_string(), close.to_string()]);
+            rest = &rest[len..];
+        } else if rest.starts_with("$$") || c == '`' {
+            return None;
+        } else if c == '\n' {
+            lines.push(Vec::new());
+            rest = after;
+        } else {
+            let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+            let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len()).max(c.len_utf8());
+            if !c.is_whitespace() {
+                lines.last_mut()?.push(rest[..len].to_uppercase());
+            }
+            rest = &rest[len..];
+        }
+    }
+    Some(lines)
+}
+
+/// The length of the block comment that *text* starts with. One comment can hold another.
+fn comment_end(text: &str) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while let Some(sign) = text[at..].find(['/', '*']).map(|n| at + n) {
+        at = sign + 2;
+        if text[sign..].starts_with("/*") {
+            depth += 1;
+        } else if text[sign..].starts_with("*/") {
+            depth -= 1;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at = sign + 1;
+        }
+    }
+    text.len()
+}
+
+/// The length of the name in quotes that *text* starts with: `"a ""b"" c"` or `[a--b]`, on one line.
+/// A `[` right after a word or another index, and one around a list or a string, is an array.
+fn quoted_name(before: &str, text: &str) -> Option<usize> {
+    let close = match text.chars().next()? {
+        '"' => '"',
+        '[' if !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | ']' | ')')) => ']',
+        _ => return None,
+    };
+    let mut at = 1;
+    loop {
+        at += text[at..].find([close, '\n']).filter(|n| text[at + n..].starts_with(close))? + 1;
+        if !text[at..].starts_with(close) {
+            break;
+        }
+        at += 1;
+    }
+    let name = &text[1..at - 1];
+    let is_array = close == ']' && (name.contains(',') || name.trim_start().starts_with(['\'', '"', '[']));
+    (!name.is_empty() && !is_array).then_some(at)
+}
+
+/// Whether a `.sql` script is for SQL Server. Each of these forms is an error in Oracle,
+/// PostgreSQL, MySQL and SQLite.
+fn is_transact_sql(content: &str) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "@@CURSOR_ROWS", "@@DBTS", "@@ERROR", "@@FETCH_STATUS", "@@IDENTITY", "@@LOCK_TIMEOUT", "@@MICROSOFTVERSION",
+        "@@NESTLEVEL", "@@OPTIONS", "@@PROCID", "@@ROWCOUNT", "@@SERVERNAME", "@@SERVICENAME", "@@SPID", "@@TRANCOUNT",
+    ];
+    const WORDS: &[&str] = &["NONCLUSTERED", "RAISERROR", "SYSNAME", "SYSDATETIMEOFFSET", "SYSUTCDATETIME", "XACT_STATE"];
+    const OPTIONS: &[&str] = &["ANSI_NULLS", "ANSI_PADDING", "IDENTITY_INSERT", "NOCOUNT", "QUOTED_IDENTIFIER", "XACT_ABORT"];
+    const BEFORE_A_NAME: &[&str] = &[
+        "ALTER", "DATABASE", "EXEC", "EXECUTE", "EXISTS", "FROM", "INDEX", "INTO", "JOIN", "ON", "PROC", "PROCEDURE",
+        "SCHEMA", "TABLE", "TRIGGER", "TYPE", "UPDATE", "USE", "VIEW",
+    ];
+    let Some(lines) = code_lines(content) else {
+        return false;
+    };
+    // The end of a batch, on a line of its own: `GO`, `GO 5`
+    let ends_batch = |line: &Vec<String>| match line.as_slice() {
+        [go] => go == "GO",
+        [go, count] => go == "GO" && count.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    if lines.iter().any(ends_batch) {
+        return true;
+    }
+    let words: Vec<&str> = lines.iter().flatten().map(String::as_str).filter(|word| !word.is_empty()).collect();
+    (0..words.len()).any(|at| {
+        let next = |n: usize| words.get(at + n).copied().unwrap_or("");
+        match words[at] {
+            "DECLARE" => next(1).starts_with('@') && !next(1).starts_with("@@"),
+            "BEGIN" => matches!(next(1), "TRY" | "CATCH" | "TRAN"),
+            "SET" => is_in(OPTIONS, next(1)),
+            "EXEC" | "EXECUTE" => next(1).starts_with("SP_") || next(1).starts_with("XP_") || next(1).starts_with('@'),
+            "CREATE" => next(1) == "OR" && next(2) == "ALTER",
+            "WITH" => next(1) == "(" && next(2) == "NOLOCK",
+            "OBJECT_ID" => next(1) == "(",
+            // `NVARCHAR(MAX)`
+            "NVARCHAR" | "VARBINARY" => next(1) == "(" && next(2) == "MAX",
+            // `[dbo].[Order]` and `INTO [Order]`. An array is `a[1]` or `= [1]`.
+            "]" => next(1) == "." && next(2) == "[",
+            "[" => at > 0 && is_in(BEFORE_A_NAME, words[at - 1]) && next(2) == "]",
+            word => is_in(FUNCTIONS, word) || is_in(WORDS, word),
+        }
+    })
+}
+
 /// The repeat count of a `GO` / `GO <count>` separator line (sqlcmd runs the
 /// preceding batch `count` times), as a decimal string without leading zeros;
 /// `None` when the line is not a separator.
@@ -343,24 +478,38 @@ const JOIN_FORMS: &[&[&str]] = &[
     &["JOIN"],
 ];
 
-fn clean_name(raw: &str) -> String {
-    raw.trim_matches(|c: char| {
-        !(c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '.')
-    })
-    .to_string()
-}
-
+/// The name after *keyword*, without the signs that quote its parts: `dbo.My Proc` for
+/// `[dbo].[My Proc]`, `dbo.p` for `dbo.p(@a int)`.
 fn object_name(header: &str, keyword: &str) -> String {
-    let upper = header.to_ascii_uppercase();
-    if let Some(pos) = upper.find(keyword) {
-        let rest = header[pos + keyword.len()..].trim_start();
-        return clean_name(
-            rest.split(|c: char| c == '(' || c.is_whitespace())
-                .next()
-                .unwrap_or(""),
-        );
+    let Some(pos) = header.to_ascii_uppercase().find(keyword) else {
+        return "(anonymous)".to_string();
+    };
+    let mut name = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = header[pos + keyword.len()..].trim_start().chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            // `]]` is a `]` in the name.
+            Some(close) if c == close => {
+                if chars.peek() == Some(&close) {
+                    name.extend(chars.next());
+                } else {
+                    quote = None;
+                }
+            }
+            Some(_) => name.push(c),
+            None if matches!(c, '[' | '"') => quote = quote_close(c),
+            // `dbo . p` is one name.
+            None if c.is_whitespace() => match chars.clone().find(|c| !c.is_whitespace()) {
+                Some('.') => {}
+                _ if name.ends_with('.') => {}
+                _ => break,
+            },
+            None if c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$' | '.') => name.push(c),
+            None => break,
+        }
     }
-    "(anonymous)".to_string()
+    name
 }
 
 const CLAUSES: &[(&str, &[&str])] = &[
@@ -1472,20 +1621,7 @@ impl Guest for TsqlParser {
         if !lower.ends_with(".sql") {
             return String::new();
         }
-        let upper = content.to_uppercase();
-        let indicators = [
-            upper.contains("DECLARE @"),
-            upper.contains("\nGO\n")
-                || upper.ends_with("\nGO")
-                || upper.contains("\r\nGO\r\n")
-                || upper.ends_with("\r\nGO"),
-            upper.contains("BEGIN TRY"),
-            upper.contains("BEGIN CATCH"),
-            upper.contains("EXEC SP_"),
-            upper.contains("EXECUTE SP_"),
-            upper.contains("@@"),
-        ];
-        if indicators.iter().any(|&b| b) {
+        if is_transact_sql(&content) {
             "tsql".to_string()
         } else {
             String::new()
@@ -1576,6 +1712,92 @@ mod tests {
             TsqlParser::detect_language("test.tsql".to_string(), "".to_string()),
             "tsql"
         );
+    }
+
+    fn detects(content: &str) -> bool {
+        TsqlParser::detect_language("a.sql".to_string(), content.to_string()) == "tsql"
+    }
+
+    /// `[dbo].[My Proc]` was named `dbo].[My`.
+    #[test]
+    fn a_procedure_is_named_without_its_brackets() {
+        for (header, name) in [
+            ("[dbo].[My Proc]", "dbo.My Proc"),
+            ("dbo.p", "dbo.p"),
+            ("dbo . [p]", "dbo.p"),
+            ("\"dbo\".\"a b\"", "dbo.a b"),
+            ("[a]]b]", "a]b"),
+            ("#tmp", "#tmp"),
+        ] {
+            let tree: serde_json::Value =
+                serde_json::from_str(&process_impl(&format!("CREATE PROCEDURE {header} @a int AS SELECT @a"))).unwrap();
+            let node = &tree["children"][0]["children"][0];
+            assert_eq!(node["node_type"], "create_or_alter_procedure_statement", "{tree}");
+            assert_eq!(node["label"], name, "{header}");
+        }
+        assert_eq!(object_name("CREATE FUNCTION dbo.f(@a int)", "FUNCTION"), "dbo.f");
+    }
+
+    #[test]
+    fn a_sql_file_for_sql_server_is_told_by_its_code() {
+        for content in [
+            "CREATE TABLE a (b int)\nGO\n",
+            "SELECT 1\r\ngo 2 -- twice\r\n",
+            "declare @a int = 1;",
+            "SET NOCOUNT ON;",
+            "BEGIN TRY SELECT 1 END TRY BEGIN CATCH END CATCH",
+            "SELECT [a] FROM [dbo].[b]",
+            "UPDATE [b] SET a = 1",
+            "IF @@ROWCOUNT = 0 PRINT 'x'",
+            "EXEC sp_rename 'a', 'b'",
+        ] {
+            assert!(detects(content), "{content}");
+        }
+    }
+
+    /// What stands in a name or a comment is no code, and does not hide the code after it.
+    #[test]
+    fn names_in_quotes_and_nested_comments_are_not_code() {
+        for sql in [
+            "SELECT [a--b] FROM t; DECLARE @a int;",
+            "SELECT [don't] FROM t; DECLARE @a int;",
+            "SELECT [a]]--b] FROM t; DECLARE @a int;",
+            "SELECT \"a/*b\" FROM t; DECLARE @a int;",
+            "/* outer /* inner */ don't run this */ DECLARE @a int;",
+            "SELECT * FROM [Order Details];",
+        ] {
+            assert!(detects(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT \"sysname\" FROM t;",
+            "SELECT \"a \"\"sysname\"\" b\" FROM t;",
+            "/* a /* b */ DECLARE @a int; */ SELECT 1;",
+            "SELECT a['it]s'], b[1], ARRAY['x--y'] FROM t;",
+        ] {
+            assert!(!detects(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_sql_file_for_another_database_is_not() {
+        for content in [
+            // Oracle: a script that runs another one.
+            "@@install.sql\n@@error_check\n",
+            "SELECT 1 FROM dual;\n/\n",
+            // PostgreSQL: a search, an array and a function.
+            "SELECT a @@ to_tsquery('b') FROM c WHERE d[1] = 2 AND e = ARRAY[f];",
+            "CREATE FUNCTION a() RETURNS int AS $$\nDECLARE @b int;\nGO\n$$ LANGUAGE plpgsql;",
+            // MySQL
+            "SET @a := 1; SELECT @@version, `b` FROM c;",
+            // BigQuery
+            "SELECT * FROM UNNEST([a])",
+            // Only in a comment or a string.
+            "/* DECLARE @a\nGO\n*/ SELECT 'SET NOCOUNT ON\nGO\n';",
+            "SELECT 1 -- GO\n;",
+            "",
+        ] {
+            assert!(!detects(content), "{content}");
+        }
     }
 
     #[test]
